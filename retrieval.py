@@ -315,7 +315,7 @@ def run(args):
     args.output.mkdir(parents=True, exist_ok=True)
     checkpoint = args.output / "finetuned_model"
     holdout = None
-    if args.fixed_epochs:
+    if args.fixed_epochs or args.predict_from:
         # Resume shortcut: reuse the epoch count and method chosen by an earlier tuning run
         # (read them from that run's log: "Holdout Recall@10 ... selected=...").
         best_epoch, selected, epoch_results = args.fixed_epochs, args.fixed_method, []
@@ -351,7 +351,7 @@ def run(args):
             lexical, texts[2], base_queries[1], base_docs, tuned_hold, best_docs, device
         ), gold_hold)
         print(f"Holdout Recall@10: {holdout}; selected={selected}", flush=True)
-    if not args.validate_only and args.full_train and not args.quick:
+    if not args.validate_only and args.full_train and not args.quick and not args.predict_from:
         # Settings (epoch count, method) are fixed by the tune split; now refit from the base
         # model on every labelled query. ~46% of test answers appear to be train products, so
         # products held out above would otherwise never get trained embeddings.
@@ -373,6 +373,11 @@ def run(args):
         best_docs = encode(model, tokenizer, product_tokens, args, device, "full-train catalog")
         model.save_pretrained(args.output / "full_model", safe_serialization=True)
         tokenizer.save_pretrained(args.output / "full_model")
+    if args.predict_from:  # prediction only, from an already trained (e.g. full-train) model
+        del model
+        model = AutoModel.from_pretrained(args.predict_from, local_files_only=True,
+                                          use_safetensors=True).to(device)
+        best_docs = encode(model, tokenizer, product_tokens, args, device, "loaded-model catalog")
     if not args.validate_only:
         tuned_test = encode(model, tokenizer, query_tokens[3], args, device, "finetuned test")
         predictions = rank_queries(
@@ -417,6 +422,8 @@ def main():
                         help="Skip the final refit on all training queries.")
     parser.add_argument("--fixed-epochs", type=int, default=0,
                         help="Skip tuning and refit on all data for this many epochs (resume shortcut).")
+    parser.add_argument("--predict-from", type=Path, default=None,
+                        help="Skip all training; load this saved model (e.g. outputs_e5/full_model) and predict.")
     parser.add_argument("--fixed-method", choices=METHODS, default="hybrid",
                         help="Method whose CSV becomes <id>_final.csv when --fixed-epochs is used.")
     parser.add_argument("--quick", action="store_true", help="Small smoke test; never submit its CSVs.")
