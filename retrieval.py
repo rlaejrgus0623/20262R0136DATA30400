@@ -1,0 +1,371 @@
+"""Train an E5 bi-encoder and retrieve ten products per review group."""
+import argparse
+import csv
+import html
+import json
+import os
+import random
+import re
+from pathlib import Path
+
+os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+
+import numpy as np
+import torch
+from sklearn.feature_extraction.text import CountVectorizer, TfidfVectorizer
+from threadpoolctl import threadpool_limits
+from torch.nn import functional as F
+from transformers import AutoModel, AutoTokenizer
+
+SEED = 42
+BASE_MODEL = "intfloat/e5-small-v2"
+BASE_REVISION = "ffb93f3bd4047442299a41ebb6fa998a38507c52"
+METHODS = ("bm25", "character", "pretrained", "finetuned", "hybrid")
+
+
+def clean(value):
+    if isinstance(value, list):
+        value = " ".join(map(str, value))
+    value = re.sub(r"<[^>]+>", " ", html.unescape(str(value or "")))
+    return " ".join(value.split())
+
+
+def reviews(row):
+    return list(dict.fromkeys(clean(review["text"]) for review in row["reviews"]))
+
+
+def metadata(row):
+    return [clean(row.get(field)) for field in ("title", "store", "features", "description")]
+
+
+def top(scores, count):
+    return np.argsort(-scores, kind="stable")[:count]
+
+
+class LexicalIndex:
+    def __init__(self, fields):
+        long_text = [" ".join([t] * 3 + [s] * 2 + [f, d]) for t, s, f, d in fields]
+        self.words = CountVectorizer(ngram_range=(1, 2), min_df=2,
+                                     max_features=180000, dtype=np.float32)
+        counts = self.words.fit_transform(long_text).tocsr()
+        df = np.asarray(counts.getnnz(axis=0))
+        idf = np.log1p((counts.shape[0] - df + 0.5) / (df + 0.5))
+        length = np.asarray(counts.sum(axis=1)).ravel()
+        norm = 1.2 * (0.25 + 0.75 * length / max(length.mean(), 1))
+        rows = np.repeat(np.arange(len(length)), np.diff(counts.indptr))
+        counts.data *= 2.2 * idf[counts.indices] / (counts.data + norm[rows])
+        self.bm25 = counts.T.tocsr()
+
+        self.chars = TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 5),
+                                    min_df=2, max_features=120000,
+                                    sublinear_tf=True, dtype=np.float32)
+        self.char_index = self.chars.fit_transform(
+            [f"{t} {s}" for t, s, _, _ in fields]
+        ).T.tocsr()
+
+    def word_scores(self, texts):
+        queries = self.words.transform(texts)
+        queries.data = 1 + np.log(queries.data)
+        return (queries @ self.bm25).toarray()
+
+    def char_scores(self, texts):
+        return (self.chars.transform(texts) @ self.char_index).toarray()
+
+
+def tokenize_reviews(tokenizer, groups, max_length):
+    """Share the token budget across reviews so each nonempty review contributes."""
+    prefix = tokenizer.encode("query:", add_special_tokens=False)
+    special = tokenizer.num_special_tokens_to_add(pair=False)
+    encoded = []
+    for start in range(0, len(groups), 256):
+        block = groups[start:start + 256]
+        flat = [review for group in block for review in group]
+        tokens = iter(tokenizer(flat, add_special_tokens=False, truncation=True,
+                                max_length=max_length)["input_ids"])
+        for group in block:
+            parts = [next(tokens) for _ in group]
+            parts = [part for part in parts if part]
+            separator = tokenizer.sep_token_id
+            budget = max_length - special - len(prefix) - max(len(parts) - 1, 0)
+            lengths = [0] * len(parts)
+            shortest_first = sorted(range(len(parts)), key=lambda index: len(parts[index]))
+            for allocated, index in enumerate(shortest_first):
+                share = budget // (len(parts) - allocated)
+                lengths[index] = min(share, len(parts[index]))
+                budget -= lengths[index]
+            sequence = list(prefix)
+            for index, (part, length) in enumerate(zip(parts, lengths)):
+                if index:
+                    sequence.append(separator)
+                sequence.extend(part[:length])
+            encoded.append(tokenizer.build_inputs_with_special_tokens(sequence))
+    return encoded
+
+
+def tokenize_products(tokenizer, fields, max_length):
+    encoded = []
+    for start in range(0, len(fields), 256):
+        texts = ["passage: " + " ".join(parts) for parts in fields[start:start + 256]]
+        encoded.extend(tokenizer(texts, truncation=True, max_length=max_length)["input_ids"])
+    return encoded
+
+
+def embed(model, tokenizer, token_ids, device):
+    batch = tokenizer.pad({"input_ids": token_ids}, padding=True, return_tensors="pt")
+    batch = {name: tensor.to(device) for name, tensor in batch.items()}
+    with torch.autocast(device.type, dtype=torch.bfloat16,
+                        enabled=device.type == "cuda" and torch.cuda.is_bf16_supported()):
+        hidden = model(**batch).last_hidden_state.float()
+    mask = batch["attention_mask"].unsqueeze(-1)
+    pooled = (hidden * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(1)
+    return F.normalize(pooled, dim=-1)
+
+
+@torch.inference_mode()
+def encode(model, tokenizer, tokens, args, device, label):
+    model.eval()
+    batches = []
+    for start in range(0, len(tokens), args.encode_batch):
+        if start == 0 or start % (args.encode_batch * 200) == 0:
+            print(f"Encoding {label}: {start}/{len(tokens)}", flush=True)
+        batches.append(embed(model, tokenizer, tokens[start:start + args.encode_batch], device).cpu())
+    return torch.cat(batches)
+
+
+def mine_negatives(lexical, text, gold, count=8):
+    result = []
+    for start in range(0, len(text), 32):
+        block = lexical.word_scores(text[start:start + 32])
+        for scores, correct in zip(block, gold[start:start + 32]):
+            scores[correct] = -np.inf
+            result.append(top(scores, min(count, len(scores) - 1)))
+    return result
+
+
+def train_epoch(model, tokenizer, query_tokens, product_tokens, gold, negatives,
+                optimizer, args, device, rng, epoch):
+    model.train()
+    order = rng.permutation(len(gold))
+    total_loss = 0.0
+    for step, start in enumerate(range(0, len(order), args.train_batch), 1):
+        rows = order[start:start + args.train_batch]
+        positives = gold[rows]
+        hard = [rng.choice(negatives[row]) for row in rows]
+        # Each product has one column. A repeated positive maps to the same target.
+        candidates = np.unique(np.r_[positives, hard])
+        targets = torch.as_tensor(np.searchsorted(candidates, positives), device=device)
+        q = embed(model, tokenizer, [query_tokens[i] for i in rows], device)
+        p = embed(model, tokenizer, [product_tokens[i] for i in candidates], device)
+        loss = F.cross_entropy(q @ p.T / 0.02, targets)
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        optimizer.step()
+        total_loss += float(loss.detach())
+        if step % 100 == 0 or start + len(rows) == len(order):
+            print(f"Epoch {epoch}, {start + len(rows)}/{len(order)}, loss={total_loss / step:.4f}",
+                  flush=True)
+
+
+def fuse(rankings, weights, size):
+    score = np.zeros(size, dtype=np.float32)
+    for order, weight in zip(rankings, weights):
+        score[order] += weight / (60 + np.arange(1, len(order) + 1))
+    return top(score, 10)
+
+
+def rank_queries(lexical, texts, base_queries, base_docs, tuned_queries, tuned_docs, device):
+    results = {name: [] for name in METHODS}
+    base_docs = base_docs.to(device)
+    tuned_docs = tuned_docs.to(device)
+    pool = min(100, len(base_docs))
+    for start in range(0, len(texts), 32):
+        stop = start + 32
+        block = texts[start:stop]
+        scores = (
+            lexical.word_scores(block),
+            lexical.char_scores(block),
+            (base_queries[start:stop].to(device) @ base_docs.T).cpu().numpy(),
+            (tuned_queries[start:stop].to(device) @ tuned_docs.T).cpu().numpy(),
+        )
+        for row in zip(*scores):
+            rankings = [top(channel, pool) for channel in row]
+            for name, order in zip(METHODS[:4], rankings):
+                results[name].append(order[:10])
+            results["hybrid"].append(fuse(rankings, (1.0, 0.5, 0.5, 1.5), len(base_docs)))
+    return {name: np.stack(rows) for name, rows in results.items()}
+
+
+def recall_at_10(predictions, gold):
+    return {name: float(np.any(values == gold[:, None], axis=1).mean())
+            for name, values in predictions.items()}
+
+
+def save_csv(path, rows, rankings, item_ids):
+    temporary = path.with_suffix(".tmp")
+    with temporary.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["query_id", *(f"item_id_{i}" for i in range(1, 11))])
+        for row, ranking in zip(rows, rankings, strict=True):
+            writer.writerow([row["query_id"], *(item_ids[i] for i in ranking)])
+    temporary.replace(path)
+
+
+def split_training(train, rng):
+    ids = sorted({row["item_id"] for row in train})
+    if len(ids) < 3:
+        raise ValueError("Training needs at least three different products.")
+    order = rng.permutation(len(ids))
+    hold_count = max(1, len(ids) // 10)
+    hold = {ids[i] for i in order[:hold_count]}
+    tune = {ids[i] for i in order[hold_count:2 * hold_count]}
+    return (
+        [row for row in train if row["item_id"] not in hold | tune],
+        [row for row in train if row["item_id"] in tune],
+        [row for row in train if row["item_id"] in hold],
+    )
+
+
+def run(args):
+    rng = np.random.default_rng(SEED)
+    random.seed(SEED)
+    torch.manual_seed(SEED)
+    torch.set_num_threads(args.threads)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Device: {device}", flush=True)
+    catalog, train, test = [
+        json.loads((args.data / filename).read_text(encoding="utf-8"))
+        for filename in ("catalog.json", "train_gold.json", "test_queries.json")
+    ]
+    if len(catalog) < 10 or not train or not test:
+        raise ValueError("Expected at least 10 catalog products and nonempty train/test files.")
+    item_ids = [row["item_id"] for row in catalog]
+    lookup = {item_id: i for i, item_id in enumerate(item_ids)}
+    if len(lookup) != len(catalog) or any(row["item_id"] not in lookup for row in train):
+        raise ValueError("Check duplicate catalog IDs and missing training product IDs.")
+    for rows in (train, test):
+        if len({row["query_id"] for row in rows}) != len(rows) or any(
+            len(row["reviews"]) != 5 for row in rows
+        ):
+            raise ValueError("Expected unique query IDs and five reviews per query.")
+
+    fit, tune, hold = split_training(train, rng)
+    if args.quick:
+        fit, tune, hold, test = fit[:64], tune[:32], hold[:32], test[:20]
+        # Keep gold products for the smoke queries plus a small catalog sample.
+        required = {row["item_id"] for row in fit + tune + hold}
+        catalog = [row for i, row in enumerate(catalog) if i < 128 or row["item_id"] in required]
+        item_ids = [row["item_id"] for row in catalog]
+        lookup = {item_id: i for i, item_id in enumerate(item_ids)}
+
+    fields = [metadata(row) for row in catalog]
+    print("Building BM25 and character TF-IDF indices...", flush=True)
+    lexical = LexicalIndex(fields)
+    groups = [fit, tune, hold, test] if not args.validate_only else [fit, tune, hold]
+    review_groups = [[reviews(row) for row in rows] for rows in groups]
+    texts = [[" ".join(group) for group in group_list] for group_list in review_groups]
+    gold_fit, gold_tune, gold_hold = [
+        np.asarray([lookup[row["item_id"]] for row in rows], dtype=np.int64)
+        for rows in (fit, tune, hold)
+    ]
+    negatives = mine_negatives(lexical, texts[0], gold_fit)
+
+    print(f"Loading {args.model}...", flush=True)
+    load_options = {"local_files_only": args.local_files_only, "trust_remote_code": False}
+    if args.model == BASE_MODEL:
+        load_options["revision"] = BASE_REVISION
+    tokenizer = AutoTokenizer.from_pretrained(args.model, **load_options)
+    model = AutoModel.from_pretrained(args.model, use_safetensors=True, **load_options).to(device)
+    product_tokens = tokenize_products(tokenizer, fields, args.product_length)
+    query_tokens = [
+        tokenize_reviews(tokenizer, group, args.query_length) for group in review_groups
+    ]
+    base_docs = encode(model, tokenizer, product_tokens, args, device, "pretrained catalog")
+    base_queries = [
+        encode(model, tokenizer, tokens, args, device, f"pretrained {label}")
+        for label, tokens in zip(("tune", "holdout", "test"), query_tokens[1:])
+    ]
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
+    args.output.mkdir(parents=True, exist_ok=True)
+    checkpoint = args.output / "finetuned_model"
+    epoch_results = []
+    best_score = -1.0
+    for epoch in range(1, args.epochs + 1):
+        train_epoch(model, tokenizer, query_tokens[0], product_tokens, gold_fit, negatives,
+                    optimizer, args, device, rng, epoch)
+        tuned_docs = encode(model, tokenizer, product_tokens, args, device, f"catalog epoch {epoch}")
+        tuned_tune = encode(model, tokenizer, query_tokens[1], args, device, f"tune epoch {epoch}")
+        tuning = recall_at_10(rank_queries(
+            lexical, texts[1], base_queries[0], base_docs, tuned_tune, tuned_docs, device
+        ), gold_tune)
+        epoch_results.append(tuning)
+        # Pick an epoch using the finetuned branch even if BM25 wins overall.
+        score = tuning["finetuned"]
+        print(f"Epoch {epoch} tune Recall@10: {tuning}", flush=True)
+        if score > best_score:
+            best_score, best_epoch = score, epoch
+            best_docs = tuned_docs
+            model.save_pretrained(checkpoint, safe_serialization=True)
+            tokenizer.save_pretrained(checkpoint)
+
+    selected = max(METHODS, key=epoch_results[best_epoch - 1].get)
+    del optimizer, model
+    model = AutoModel.from_pretrained(checkpoint, local_files_only=True, use_safetensors=True).to(device)
+    tuned_hold = encode(model, tokenizer, query_tokens[2], args, device, "finetuned holdout")
+    holdout = recall_at_10(rank_queries(
+        lexical, texts[2], base_queries[1], base_docs, tuned_hold, best_docs, device
+    ), gold_hold)
+    print(f"Holdout Recall@10: {holdout}; selected={selected}", flush=True)
+    if not args.validate_only:
+        tuned_test = encode(model, tokenizer, query_tokens[3], args, device, "finetuned test")
+        predictions = rank_queries(
+            lexical, texts[3], base_queries[2], base_docs, tuned_test, best_docs, device
+        )
+        for name, rankings in predictions.items():
+            filename = (
+                f"SMOKE_{name}.csv" if args.quick else
+                f"{args.student_id}_final.csv" if name == selected else f"ablation_{name}.csv"
+            )
+            save_csv(args.output / filename, test, rankings, item_ids)
+    metrics = {
+        "model": args.model, "revision": load_options.get("revision"),
+        "seed": SEED, "quick": args.quick,
+        "best_epoch": best_epoch, "selected_method": selected,
+        "fit_rows": len(fit), "tune_rows": len(tune), "holdout_rows": len(hold),
+        "tuning_recall_at_10_by_epoch": epoch_results, "holdout_recall_at_10": holdout,
+    }
+    (args.output / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data", type=Path, default=Path("data"))
+    parser.add_argument("--output", type=Path, default=Path("outputs_e5"))
+    parser.add_argument("--student-id")
+    parser.add_argument("--model", default=BASE_MODEL)
+    parser.add_argument("--local-files-only", action="store_true")
+    parser.add_argument("--epochs", type=int, default=2)
+    parser.add_argument("--train-batch", type=int, default=8)
+    parser.add_argument("--encode-batch", type=int, default=32)
+    parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--query-length", type=int, default=320)
+    parser.add_argument("--product-length", type=int, default=192)
+    parser.add_argument("--learning-rate", type=float, default=2e-5)
+    parser.add_argument("--quick", action="store_true", help="Small smoke test; never submit its CSVs.")
+    parser.add_argument("--validate-only", action="store_true")
+    args = parser.parse_args()
+    if not (args.student_id or args.quick or args.validate_only):
+        parser.error("--student-id is required when generating a submission.")
+    if min(args.epochs, args.train_batch, args.encode_batch, args.threads) < 1:
+        parser.error("Epochs, batch sizes, and threads must be positive.")
+    if not (32 <= args.query_length <= 512 and 16 <= args.product_length <= 512):
+        parser.error("Use 32–512 review tokens and 16–512 product tokens.")
+    if not 0 < args.learning_rate < 1:
+        parser.error("--learning-rate must be between 0 and 1.")
+    with threadpool_limits(limits=args.threads):
+        run(args)
+
+
+if __name__ == "__main__":
+    main()
