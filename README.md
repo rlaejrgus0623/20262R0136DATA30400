@@ -1,8 +1,19 @@
 # 리뷰로 상품 검색하기
 
-같은 상품의 리뷰 5개를 받아 카탈로그에서 상품 ID 10개를 검색한다. 기본 모델은 [intfloat/e5-small-v2](https://huggingface.co/intfloat/e5-small-v2)다. 첫 실행에서 모델 파일을 내려받고 리뷰 토큰화·임베딩·학습은 로컬에서 수행한다. 모델이 캐시되어 있거나 로컬 모델 경로를 사용한다면 `--local-files-only`를 붙일 수 있다.
+같은 상품의 리뷰 5개를 받아 카탈로그에서 상품 ID 10개를 검색한다. 기본 모델은 [facebook/contriever-msmarco](https://huggingface.co/facebook/contriever-msmarco)다.
 
-과제는 공개 사전학습 모델 사용을 허용하되 Amazon 상품 데이터로 파인튜닝된 모델은 제외한다. [E5 논문](https://arxiv.org/abs/2212.03533) 4.1절에 공개된 지도학습 데이터는 MS MARCO, Natural Questions, NLI다. 다른 체크포인트로 바꿀 때도 그 모델의 학습 이력을 확인한다.
+## 사전학습 모델과 Honor Code
+
+과제는 공개 사전학습 모델 사용을 허용하되 Amazon 상품 데이터로 파인튜닝된 모델은 제외한다. 학습 데이터가 가장 명확하게 공개된 모델을 기본값으로 쓴다.
+
+| 모델 | 학습 데이터 | 근거 |
+|---|---|---|
+| **facebook/contriever-msmarco** (기본) | BERT-base → 영어 Wikipedia + CCNet 비지도 대조학습 → MS MARCO 파인튜닝 | [Contriever 논문](https://arxiv.org/abs/2112.09118), [GitHub](https://github.com/facebookresearch/contriever) |
+| intfloat/e5-small-v2 (`--model`로 선택) | CCPairs(Reddit, StackExchange, Wikipedia, S2ORC, Common Crawl, 뉴스 등) → MS MARCO, NQ, NLI | [E5 논문](https://arxiv.org/abs/2212.03533) |
+
+검토 후 제외한 모델: nomic-embed-text(사전학습 데이터에 Amazon Reviews 포함), sentence-transformers `multi-qa-*`(Amazon QA 포함).
+
+Contriever의 main 브랜치에는 `pytorch_model.bin`만 있어, Hugging Face 변환 봇이 같은 저장소에 올린 safetensors 버전(`refs/pr/2`, 가중치 동일)을 사용한다.
 
 ## 실행
 
@@ -21,10 +32,10 @@ CUDA를 사용할 수 있으면 자동으로 사용한다. 전체 카탈로그�
 ## 학습과 평가
 
 1. 상품 ID 기준으로 train을 약 80% 학습, 10% 방식 선택, 10% 최종 검증으로 나눈다. 카탈로그 메타데이터는 전체 검색 후보로 사용한다.
-2. E5로 리뷰와 상품을 각각 인코딩한다. 리뷰는 최대 320토큰을 본문별로 나누어 사용하고 상품은 제목·판매처·특징·설명 순으로 최대 192토큰을 사용한다.
-3. 학습 구간에서 리뷰와 정답 상품을 양성 쌍으로 사용한다. 배치 내 다른 상품과 BM25 상위 오답을 함께 비교하고, softmax cross-entropy의 기울기로 **E5 인코더 전체**를 업데이트한다.
+2. 사전학습 인코더(기본 Contriever)로 리뷰와 상품을 각각 인코딩한다. 리뷰는 최대 320토큰을 본문별로 나누어 사용하고 상품은 제목·판매처·특징·설명 순으로 최대 192토큰을 사용한다.
+3. 학습 구간에서 리뷰와 정답 상품을 양성 쌍으로 사용한다. 배치 내 다른 상품과 BM25 상위 오답을 함께 비교하고, softmax cross-entropy의 기울기로 **인코더 전체**를 업데이트한다.
 4. 방식 선택이 끝나면 **train 전체(20,000개)로 처음부터 다시 학습**해 테스트 예측을 만든다(`--no-full-train`으로 끌 수 있음). 테스트 정답의 상당수가 train 상품으로 보이므로, 학습에서 빠진 상품이 없도록 하기 위함이다.
-5. BM25, 문자 TF-IDF, 파인튜닝 전 E5, 파인튜닝 후 E5, 네 방식의 순위를 합친 RRF를 비교한다. 검증용 쿼리에서 파인튜닝 E5의 Recall@10으로 체크포인트를 고르고, 같은 구간에서 가장 높은 Recall@10을 기록한 방식으로 최종 CSV를 만든다. 별도 holdout은 성능 확인에만 사용한다.
+5. BM25, 문자 TF-IDF, 파인튜닝 전 인코더, 파인튜닝 후 인코더, 네 방식의 순위를 합친 RRF를 비교한다. 검증용 쿼리에서 파인튜닝 인코더의 Recall@10으로 체크포인트를 고르고, 같은 구간에서 가장 높은 Recall@10을 기록한 방식으로 최종 CSV를 만든다. 별도 holdout은 성능 확인에만 사용한다.
 
 기본 출력은 `outputs_e5/` 아래에 생성된다.
 
@@ -40,6 +51,7 @@ CUDA를 사용할 수 있으면 자동으로 사용한다. 전체 카탈로그�
 | BM25 `k1=1.2, b=0.75` → `k1=8.0, b=1.0` | 2,000개 검증 쿼리에서 BM25 단독 R@10 0.294 → 0.453, R@100 0.610 → 0.812 |
 | 학습 배치 8 → 64, epoch 2 → 3, warmup + linear decay | 배치 내 오답 수 증가 (contrastive 학습) |
 | 최종 모델을 train 전체로 재학습 | 학습에서 빠지던 20% 상품도 임베딩 학습 |
+| 기본 모델 e5-small-v2 → contriever-msmarco | 학습 데이터 출처가 가장 명확함 (Honor Code) |
 
 ## AWS GPU에서 실행
 

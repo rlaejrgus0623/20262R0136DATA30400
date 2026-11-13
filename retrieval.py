@@ -19,8 +19,24 @@ from torch.nn import functional as F
 from transformers import AutoModel, AutoTokenizer, get_linear_schedule_with_warmup
 
 SEED = 42
-BASE_MODEL = "intfloat/e5-small-v2"
-BASE_REVISION = "ffb93f3bd4047442299a41ebb6fa998a38507c52"
+# Training-data provenance (Honor Code: no models fine-tuned on Amazon product data)
+# - facebook/contriever-msmarco: BERT-base -> unsupervised contrastive on English Wikipedia + CCNet
+#   -> fine-tuned on MS MARCO (Izacard et al., 2021, arXiv:2112.09118). Default: clearest provenance.
+#   "refs/pr/2" is the safetensors conversion of the official weights by Hugging Face's SFconvertbot
+#   (main only has pytorch_model.bin, which transformers>=4.50 refuses to load with torch<2.6).
+# - intfloat/e5-small-v2: CCPairs (Reddit, StackExchange, Wikipedia, S2ORC, Common Crawl, news, ...)
+#   -> MS MARCO, NQ, NLI (Wang et al., 2022, arXiv:2212.03533).
+MODEL_PRESETS = {
+    "facebook/contriever-msmarco": {"revision": "refs/pr/2", "query_prefix": "", "passage_prefix": ""},
+    "intfloat/e5-small-v2": {"revision": "ffb93f3bd4047442299a41ebb6fa998a38507c52",
+                             "query_prefix": "query:", "passage_prefix": "passage: "},
+    "intfloat/e5-base-v2": {"revision": None, "query_prefix": "query:", "passage_prefix": "passage: "},
+}
+BASE_MODEL = "facebook/contriever-msmarco"
+
+
+def preset(model_name):
+    return MODEL_PRESETS.get(model_name, {"revision": None, "query_prefix": "", "passage_prefix": ""})
 METHODS = ("bm25", "character", "pretrained", "finetuned", "hybrid")
 
 
@@ -74,9 +90,9 @@ class LexicalIndex:
         return (self.chars.transform(texts) @ self.char_index).toarray()
 
 
-def tokenize_reviews(tokenizer, groups, max_length):
+def tokenize_reviews(tokenizer, groups, max_length, query_prefix=""):
     """Share the token budget across reviews so each nonempty review contributes."""
-    prefix = tokenizer.encode("query:", add_special_tokens=False)
+    prefix = tokenizer.encode(query_prefix, add_special_tokens=False) if query_prefix else []
     special = tokenizer.num_special_tokens_to_add(pair=False)
     encoded = []
     for start in range(0, len(groups), 256):
@@ -104,10 +120,10 @@ def tokenize_reviews(tokenizer, groups, max_length):
     return encoded
 
 
-def tokenize_products(tokenizer, fields, max_length):
+def tokenize_products(tokenizer, fields, max_length, passage_prefix=""):
     encoded = []
     for start in range(0, len(fields), 256):
-        texts = ["passage: " + " ".join(parts) for parts in fields[start:start + 256]]
+        texts = [passage_prefix + " ".join(parts) for parts in fields[start:start + 256]]
         encoded.extend(tokenizer(texts, truncation=True, max_length=max_length)["input_ids"])
     return encoded
 
@@ -281,13 +297,15 @@ def run(args):
 
     print(f"Loading {args.model}...", flush=True)
     load_options = {"local_files_only": args.local_files_only, "trust_remote_code": False}
-    if args.model == BASE_MODEL:
-        load_options["revision"] = BASE_REVISION
+    cfg = preset(args.model)
+    if cfg["revision"]:
+        load_options["revision"] = cfg["revision"]
     tokenizer = AutoTokenizer.from_pretrained(args.model, **load_options)
     model = AutoModel.from_pretrained(args.model, use_safetensors=True, **load_options).to(device)
-    product_tokens = tokenize_products(tokenizer, fields, args.product_length)
+    product_tokens = tokenize_products(tokenizer, fields, args.product_length, cfg["passage_prefix"])
     query_tokens = [
-        tokenize_reviews(tokenizer, group, args.query_length) for group in review_groups
+        tokenize_reviews(tokenizer, group, args.query_length, cfg["query_prefix"])
+        for group in review_groups
     ]
     base_docs = encode(model, tokenizer, product_tokens, args, device, "pretrained catalog")
     base_queries = [
