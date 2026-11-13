@@ -23,7 +23,8 @@ CUDA를 사용할 수 있으면 자동으로 사용한다. 전체 카탈로그�
 1. 상품 ID 기준으로 train을 약 80% 학습, 10% 방식 선택, 10% 최종 검증으로 나눈다. 카탈로그 메타데이터는 전체 검색 후보로 사용한다.
 2. E5로 리뷰와 상품을 각각 인코딩한다. 리뷰는 최대 320토큰을 본문별로 나누어 사용하고 상품은 제목·판매처·특징·설명 순으로 최대 192토큰을 사용한다.
 3. 학습 구간에서 리뷰와 정답 상품을 양성 쌍으로 사용한다. 배치 내 다른 상품과 BM25 상위 오답을 함께 비교하고, softmax cross-entropy의 기울기로 **E5 인코더 전체**를 업데이트한다.
-4. BM25, 문자 TF-IDF, 파인튜닝 전 E5, 파인튜닝 후 E5, 네 방식의 순위를 합친 RRF를 비교한다. 검증용 쿼리에서 파인튜닝 E5의 Recall@10으로 체크포인트를 고르고, 같은 구간에서 가장 높은 Recall@10을 기록한 방식으로 최종 CSV를 만든다. 별도 holdout은 성능 확인에만 사용한다.
+4. 방식 선택이 끝나면 **train 전체(20,000개)로 처음부터 다시 학습**해 테스트 예측을 만든다(`--no-full-train`으로 끌 수 있음). 테스트 정답의 상당수가 train 상품으로 보이므로, 학습에서 빠진 상품이 없도록 하기 위함이다.
+5. BM25, 문자 TF-IDF, 파인튜닝 전 E5, 파인튜닝 후 E5, 네 방식의 순위를 합친 RRF를 비교한다. 검증용 쿼리에서 파인튜닝 E5의 Recall@10으로 체크포인트를 고르고, 같은 구간에서 가장 높은 Recall@10을 기록한 방식으로 최종 CSV를 만든다. 별도 holdout은 성능 확인에만 사용한다.
 
 기본 출력은 `outputs_e5/` 아래에 생성된다.
 
@@ -31,3 +32,38 @@ CUDA를 사용할 수 있으면 자동으로 사용한다. 전체 카탈로그�
 - `ablation_*.csv`는 나머지 방식의 전체 테스트 예측이다. 선택된 방식의 CSV는 `학번_final.csv`로 저장된다.
 - `metrics.json`에는 선택된 방식, epoch, 로컬 Recall@10이 기록된다.
 - `finetuned_model/`에는 선택한 epoch의 인코더와 토크나이저가 저장된다.
+
+## 변경 이력 (improve-v1)
+
+| 변경 | 근거 |
+|---|---|
+| BM25 `k1=1.2, b=0.75` → `k1=8.0, b=1.0` | 2,000개 검증 쿼리에서 BM25 단독 R@10 0.294 → 0.453, R@100 0.610 → 0.812 |
+| 학습 배치 8 → 64, epoch 2 → 3, warmup + linear decay | 배치 내 오답 수 증가 (contrastive 학습) |
+| 최종 모델을 train 전체로 재학습 | 학습에서 빠지던 20% 상품도 임베딩 학습 |
+
+## AWS GPU에서 실행
+
+```bash
+# 1) 코드 받기 (private 레포: GitHub 토큰 또는 SSH 키 필요)
+git clone -b improve-v1 https://github.com/rlaejrgus0623/20262R0136DATA30400.git
+cd 20262R0136DATA30400
+
+# 2) 데이터 넣기 (로컬 PC에서 실행)
+#    scp -i 키.pem catalog.json train_gold.json test_queries.json ubuntu@<서버IP>:~/20262R0136DATA30400/data/
+
+# 3) 환경
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+
+# 4) 빠른 동작 확인 → 전체 실행 (tmux 안에서 실행하면 접속이 끊겨도 계속 돈다)
+python retrieval.py --data data --quick --epochs 1 --output smoke_e5
+tmux new -s run
+python retrieval.py --data data --student-id 학번 2>&1 | tee run.log
+#   (Ctrl+B 후 D로 빠져나오기, 다시 보기: tmux attach -t run)
+
+# 5) 결과 가져오기 (로컬 PC에서 실행)
+#    scp -i 키.pem ubuntu@<서버IP>:~/20262R0136DATA30400/outputs_e5/*.csv .
+```
+
+GPU 메모리 부족(`CUDA out of memory`)이 나면 `--train-batch 32`(그래도 안 되면 16)로 줄인다.

@@ -16,7 +16,7 @@ import torch
 from sklearn.feature_extraction.text import CountVectorizer, TfidfVectorizer
 from threadpoolctl import threadpool_limits
 from torch.nn import functional as F
-from transformers import AutoModel, AutoTokenizer
+from transformers import AutoModel, AutoTokenizer, get_linear_schedule_with_warmup
 
 SEED = 42
 BASE_MODEL = "intfloat/e5-small-v2"
@@ -44,7 +44,7 @@ def top(scores, count):
 
 
 class LexicalIndex:
-    def __init__(self, fields):
+    def __init__(self, fields, k1=8.0, b=1.0):
         long_text = [" ".join([t] * 3 + [s] * 2 + [f, d]) for t, s, f, d in fields]
         self.words = CountVectorizer(ngram_range=(1, 2), min_df=2,
                                      max_features=180000, dtype=np.float32)
@@ -52,9 +52,10 @@ class LexicalIndex:
         df = np.asarray(counts.getnnz(axis=0))
         idf = np.log1p((counts.shape[0] - df + 0.5) / (df + 0.5))
         length = np.asarray(counts.sum(axis=1)).ravel()
-        norm = 1.2 * (0.25 + 0.75 * length / max(length.mean(), 1))
+        # k1/b tuned on a 2,000-query split: (1.2, 0.75) R@10 0.294 -> (8.0, 1.0) 0.453
+        norm = k1 * ((1 - b) + b * length / max(length.mean(), 1))
         rows = np.repeat(np.arange(len(length)), np.diff(counts.indptr))
-        counts.data *= 2.2 * idf[counts.indices] / (counts.data + norm[rows])
+        counts.data *= (k1 + 1) * idf[counts.indices] / (counts.data + norm[rows])
         self.bm25 = counts.T.tocsr()
 
         self.chars = TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 5),
@@ -144,7 +145,7 @@ def mine_negatives(lexical, text, gold, count=8):
 
 
 def train_epoch(model, tokenizer, query_tokens, product_tokens, gold, negatives,
-                optimizer, args, device, rng, epoch):
+                optimizer, args, device, rng, epoch, scheduler=None):
     model.train()
     order = rng.permutation(len(gold))
     total_loss = 0.0
@@ -162,10 +163,17 @@ def train_epoch(model, tokenizer, query_tokens, product_tokens, gold, negatives,
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
+        if scheduler is not None:
+            scheduler.step()
         total_loss += float(loss.detach())
         if step % 100 == 0 or start + len(rows) == len(order):
             print(f"Epoch {epoch}, {start + len(rows)}/{len(order)}, loss={total_loss / step:.4f}",
                   flush=True)
+
+
+def make_scheduler(optimizer, rows, args, epochs):
+    steps = epochs * ((rows + args.train_batch - 1) // args.train_batch)
+    return get_linear_schedule_with_warmup(optimizer, int(0.06 * steps), steps)
 
 
 def fuse(rankings, weights, size):
@@ -261,7 +269,7 @@ def run(args):
 
     fields = [metadata(row) for row in catalog]
     print("Building BM25 and character TF-IDF indices...", flush=True)
-    lexical = LexicalIndex(fields)
+    lexical = LexicalIndex(fields, args.bm25_k1, args.bm25_b)
     groups = [fit, tune, hold, test] if not args.validate_only else [fit, tune, hold]
     review_groups = [[reviews(row) for row in rows] for rows in groups]
     texts = [[" ".join(group) for group in group_list] for group_list in review_groups]
@@ -287,13 +295,14 @@ def run(args):
         for label, tokens in zip(("tune", "holdout", "test"), query_tokens[1:])
     ]
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
+    scheduler = make_scheduler(optimizer, len(gold_fit), args, args.epochs)
     args.output.mkdir(parents=True, exist_ok=True)
     checkpoint = args.output / "finetuned_model"
     epoch_results = []
     best_score = -1.0
     for epoch in range(1, args.epochs + 1):
         train_epoch(model, tokenizer, query_tokens[0], product_tokens, gold_fit, negatives,
-                    optimizer, args, device, rng, epoch)
+                    optimizer, args, device, rng, epoch, scheduler)
         tuned_docs = encode(model, tokenizer, product_tokens, args, device, f"catalog epoch {epoch}")
         tuned_tune = encode(model, tokenizer, query_tokens[1], args, device, f"tune epoch {epoch}")
         tuning = recall_at_10(rank_queries(
@@ -317,6 +326,27 @@ def run(args):
         lexical, texts[2], base_queries[1], base_docs, tuned_hold, best_docs, device
     ), gold_hold)
     print(f"Holdout Recall@10: {holdout}; selected={selected}", flush=True)
+    if not args.validate_only and args.full_train and not args.quick:
+        # Settings (epoch count, method) are fixed by the tune split; now refit from the base
+        # model on every labelled query. ~46% of test answers appear to be train products, so
+        # products held out above would otherwise never get trained embeddings.
+        print(f"Refitting on all {len(train)} training queries for {best_epoch} epoch(s)...", flush=True)
+        del model
+        torch.manual_seed(SEED)
+        model = AutoModel.from_pretrained(args.model, use_safetensors=True, **load_options).to(device)
+        all_rows = fit + tune + hold
+        all_tokens = query_tokens[0] + query_tokens[1] + query_tokens[2]
+        gold_all = np.asarray([lookup[row["item_id"]] for row in all_rows], dtype=np.int64)
+        all_negatives = mine_negatives(lexical, texts[0] + texts[1] + texts[2], gold_all)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
+        scheduler = make_scheduler(optimizer, len(gold_all), args, best_epoch)
+        for epoch in range(1, best_epoch + 1):
+            train_epoch(model, tokenizer, all_tokens, product_tokens, gold_all, all_negatives,
+                        optimizer, args, device, rng, epoch, scheduler)
+        del optimizer
+        best_docs = encode(model, tokenizer, product_tokens, args, device, "full-train catalog")
+        model.save_pretrained(args.output / "full_model", safe_serialization=True)
+        tokenizer.save_pretrained(args.output / "full_model")
     if not args.validate_only:
         tuned_test = encode(model, tokenizer, query_tokens[3], args, device, "finetuned test")
         predictions = rank_queries(
@@ -332,6 +362,8 @@ def run(args):
         "model": args.model, "revision": load_options.get("revision"),
         "seed": SEED, "quick": args.quick,
         "best_epoch": best_epoch, "selected_method": selected,
+        "full_train": bool(args.full_train and not args.quick and not args.validate_only),
+        "bm25_k1": args.bm25_k1, "bm25_b": args.bm25_b, "train_batch": args.train_batch,
         "fit_rows": len(fit), "tune_rows": len(tune), "holdout_rows": len(hold),
         "tuning_recall_at_10_by_epoch": epoch_results, "holdout_recall_at_10": holdout,
     }
@@ -345,13 +377,18 @@ def main():
     parser.add_argument("--student-id")
     parser.add_argument("--model", default=BASE_MODEL)
     parser.add_argument("--local-files-only", action="store_true")
-    parser.add_argument("--epochs", type=int, default=2)
-    parser.add_argument("--train-batch", type=int, default=8)
+    parser.add_argument("--epochs", type=int, default=3)
+    parser.add_argument("--train-batch", type=int, default=64,
+                        help="Queries per step. Larger = more in-batch negatives. Lower it on OOM.")
     parser.add_argument("--encode-batch", type=int, default=32)
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--query-length", type=int, default=320)
     parser.add_argument("--product-length", type=int, default=192)
     parser.add_argument("--learning-rate", type=float, default=2e-5)
+    parser.add_argument("--bm25-k1", type=float, default=8.0)
+    parser.add_argument("--bm25-b", type=float, default=1.0)
+    parser.add_argument("--no-full-train", dest="full_train", action="store_false",
+                        help="Skip the final refit on all training queries.")
     parser.add_argument("--quick", action="store_true", help="Small smoke test; never submit its CSVs.")
     parser.add_argument("--validate-only", action="store_true")
     args = parser.parse_args()
