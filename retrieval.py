@@ -312,38 +312,45 @@ def run(args):
         encode(model, tokenizer, tokens, args, device, f"pretrained {label}")
         for label, tokens in zip(("tune", "holdout", "test"), query_tokens[1:])
     ]
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
-    scheduler = make_scheduler(optimizer, len(gold_fit), args, args.epochs)
     args.output.mkdir(parents=True, exist_ok=True)
     checkpoint = args.output / "finetuned_model"
-    epoch_results = []
-    best_score = -1.0
-    for epoch in range(1, args.epochs + 1):
-        train_epoch(model, tokenizer, query_tokens[0], product_tokens, gold_fit, negatives,
-                    optimizer, args, device, rng, epoch, scheduler)
-        tuned_docs = encode(model, tokenizer, product_tokens, args, device, f"catalog epoch {epoch}")
-        tuned_tune = encode(model, tokenizer, query_tokens[1], args, device, f"tune epoch {epoch}")
-        tuning = recall_at_10(rank_queries(
-            lexical, texts[1], base_queries[0], base_docs, tuned_tune, tuned_docs, device
-        ), gold_tune)
-        epoch_results.append(tuning)
-        # Pick an epoch using the finetuned branch even if BM25 wins overall.
-        score = tuning["finetuned"]
-        print(f"Epoch {epoch} tune Recall@10: {tuning}", flush=True)
-        if score > best_score:
-            best_score, best_epoch = score, epoch
-            best_docs = tuned_docs
-            model.save_pretrained(checkpoint, safe_serialization=True)
-            tokenizer.save_pretrained(checkpoint)
+    holdout = None
+    if args.fixed_epochs:
+        # Resume shortcut: reuse the epoch count and method chosen by an earlier tuning run
+        # (read them from that run's log: "Holdout Recall@10 ... selected=...").
+        best_epoch, selected, epoch_results = args.fixed_epochs, args.fixed_method, []
+        print(f"Skipping tuning: epochs={best_epoch}, method={selected}", flush=True)
+    else:
+        optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
+        scheduler = make_scheduler(optimizer, len(gold_fit), args, args.epochs)
+        epoch_results = []
+        best_score = -1.0
+        for epoch in range(1, args.epochs + 1):
+            train_epoch(model, tokenizer, query_tokens[0], product_tokens, gold_fit, negatives,
+                        optimizer, args, device, rng, epoch, scheduler)
+            tuned_docs = encode(model, tokenizer, product_tokens, args, device, f"catalog epoch {epoch}")
+            tuned_tune = encode(model, tokenizer, query_tokens[1], args, device, f"tune epoch {epoch}")
+            tuning = recall_at_10(rank_queries(
+                lexical, texts[1], base_queries[0], base_docs, tuned_tune, tuned_docs, device
+            ), gold_tune)
+            epoch_results.append(tuning)
+            # Pick an epoch using the finetuned branch even if BM25 wins overall.
+            score = tuning["finetuned"]
+            print(f"Epoch {epoch} tune Recall@10: {tuning}", flush=True)
+            if score > best_score:
+                best_score, best_epoch = score, epoch
+                best_docs = tuned_docs
+                model.save_pretrained(checkpoint, safe_serialization=True)
+                tokenizer.save_pretrained(checkpoint)
 
-    selected = max(METHODS, key=epoch_results[best_epoch - 1].get)
-    del optimizer, model
-    model = AutoModel.from_pretrained(checkpoint, local_files_only=True, use_safetensors=True).to(device)
-    tuned_hold = encode(model, tokenizer, query_tokens[2], args, device, "finetuned holdout")
-    holdout = recall_at_10(rank_queries(
-        lexical, texts[2], base_queries[1], base_docs, tuned_hold, best_docs, device
-    ), gold_hold)
-    print(f"Holdout Recall@10: {holdout}; selected={selected}", flush=True)
+        selected = max(METHODS, key=epoch_results[best_epoch - 1].get)
+        del optimizer, model
+        model = AutoModel.from_pretrained(checkpoint, local_files_only=True, use_safetensors=True).to(device)
+        tuned_hold = encode(model, tokenizer, query_tokens[2], args, device, "finetuned holdout")
+        holdout = recall_at_10(rank_queries(
+            lexical, texts[2], base_queries[1], base_docs, tuned_hold, best_docs, device
+        ), gold_hold)
+        print(f"Holdout Recall@10: {holdout}; selected={selected}", flush=True)
     if not args.validate_only and args.full_train and not args.quick:
         # Settings (epoch count, method) are fixed by the tune split; now refit from the base
         # model on every labelled query. ~46% of test answers appear to be train products, so
@@ -361,6 +368,7 @@ def run(args):
         for epoch in range(1, best_epoch + 1):
             train_epoch(model, tokenizer, all_tokens, product_tokens, gold_all, all_negatives,
                         optimizer, args, device, rng, epoch, scheduler)
+            model.save_pretrained(args.output / "full_model", safe_serialization=True)
         del optimizer
         best_docs = encode(model, tokenizer, product_tokens, args, device, "full-train catalog")
         model.save_pretrained(args.output / "full_model", safe_serialization=True)
@@ -407,6 +415,10 @@ def main():
     parser.add_argument("--bm25-b", type=float, default=1.0)
     parser.add_argument("--no-full-train", dest="full_train", action="store_false",
                         help="Skip the final refit on all training queries.")
+    parser.add_argument("--fixed-epochs", type=int, default=0,
+                        help="Skip tuning and refit on all data for this many epochs (resume shortcut).")
+    parser.add_argument("--fixed-method", choices=METHODS, default="hybrid",
+                        help="Method whose CSV becomes <id>_final.csv when --fixed-epochs is used.")
     parser.add_argument("--quick", action="store_true", help="Small smoke test; never submit its CSVs.")
     parser.add_argument("--validate-only", action="store_true")
     args = parser.parse_args()
@@ -416,6 +428,8 @@ def main():
         parser.error("Epochs, batch sizes, and threads must be positive.")
     if not (32 <= args.query_length <= 512 and 16 <= args.product_length <= 512):
         parser.error("Use 32–512 review tokens and 16–512 product tokens.")
+    if args.fixed_epochs and (not args.full_train or args.quick or args.validate_only):
+        parser.error("--fixed-epochs needs the full-train refit (no --no-full-train/--quick/--validate-only).")
     if not 0 < args.learning_rate < 1:
         parser.error("--learning-rate must be between 0 and 1.")
     with threadpool_limits(limits=args.threads):
