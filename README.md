@@ -44,7 +44,16 @@ CUDA를 사용할 수 있으면 자동으로 사용한다. 전체 카탈로그�
 - `metrics.json`에는 선택된 방식, epoch, 로컬 Recall@10이 기록된다.
 - `finetuned_model/`에는 선택한 epoch의 인코더와 토크나이저가 저장된다.
 
-## 변경 이력 (improve-v1)
+## 결과
+
+| 버전 | 모델 | holdout R@10 (hybrid) | Kaggle public R@10 |
+|---|---|---|---|
+| 초기 버전 (`0659c19`) | e5-small-v2, BM25 기본값, 배치 8 | – | 0.62 |
+| **`kaggle-0.6645` 태그** | contriever-msmarco, BM25 튜닝, 배치 64, train 전체 재학습 | **0.6245** | **0.6645** |
+
+`kaggle-0.6645` holdout Recall@10 (방식별): BM25 0.475 · 문자 TF-IDF 0.341 · 사전학습 0.411 · 파인튜닝 0.578 · **RRF 0.6245 (선택)**
+
+## 변경 이력
 
 | 변경 | 근거 |
 |---|---|
@@ -52,30 +61,27 @@ CUDA를 사용할 수 있으면 자동으로 사용한다. 전체 카탈로그�
 | 학습 배치 8 → 64, epoch 2 → 3, warmup + linear decay | 배치 내 오답 수 증가 (contrastive 학습) |
 | 최종 모델을 train 전체로 재학습 | 학습에서 빠지던 20% 상품도 임베딩 학습 |
 | 기본 모델 e5-small-v2 → contriever-msmarco | 학습 데이터 출처가 가장 명확함 (Honor Code) |
+| `top()` 메모리 누수 수정 | `argsort(...)[:k]`가 5만 개짜리 배열 전체를 붙잡아 test 예측에서 약 37GB 사용 → 30GB 인스턴스가 다운됨 |
+| `--predict-from`, `--cache-dir`, 순위 계산 체크포인트 | 중단된 실행을 학습 없이 이어서 예측 |
 
-## AWS GPU에서 실행
+## AWS SageMaker에서 실행 (수업 환경: ml.g6.2xlarge, NVIDIA L4)
 
-```bash
-# 1) 코드 받기 (private 레포: GitHub 토큰 또는 SSH 키 필요)
-git clone -b improve-v1 https://github.com/rlaejrgus0623/20262R0136DATA30400.git
-cd 20262R0136DATA30400
+JupyterLab의 `conda_pytorch` 노트북에서 실행한다. torch는 커널에 설치된 것을 그대로 쓴다.
 
-# 2) 데이터 넣기 (로컬 PC에서 실행)
-#    scp -i 키.pem catalog.json train_gold.json test_queries.json ubuntu@<서버IP>:~/20262R0136DATA30400/data/
-
-# 3) 환경
-python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"
-
-# 4) 빠른 동작 확인 → 전체 실행 (tmux 안에서 실행하면 접속이 끊겨도 계속 돈다)
-python retrieval.py --data data --quick --epochs 1 --output smoke_e5
-tmux new -s run
-python retrieval.py --data data --student-id 학번 2>&1 | tee run.log
-#   (Ctrl+B 후 D로 빠져나오기, 다시 보기: tmux attach -t run)
-
-# 5) 결과 가져오기 (로컬 PC에서 실행)
-#    scp -i 키.pem ubuntu@<서버IP>:~/20262R0136DATA30400/outputs_e5/*.csv .
+```python
+%pip install -q transformers==4.51.3 threadpoolctl==3.6.0 scikit-learn
+import os
+os.environ["HF_HOME"] = "/home/ec2-user/SageMaker/hf"   # 모델 캐시를 영구 디스크에 저장
+%cd /home/ec2-user/SageMaker/<프로젝트 폴더>
 ```
 
-GPU 메모리 부족(`CUDA out of memory`)이 나면 `--train-batch 32`(그래도 안 되면 16)로 줄인다.
+```bash
+# 동작 확인 (수 분)
+!python retrieval.py --data data --quick --epochs 1 --output smoke
+# 전체 실행: 검증용 학습 → train 전체 재학습 → 예측 (약 3시간)
+!OMP_NUM_THREADS=4 nice -n 10 python retrieval.py --data data --student-id 학번 --cache-dir outputs_e5/cache > run.log 2>&1
+# 학습된 모델로 예측만 다시 (중단됐을 때)
+!OMP_NUM_THREADS=4 nice -n 10 python retrieval.py --data data --student-id 학번 --predict-from outputs_e5/full_model --fixed-method hybrid --cache-dir outputs_e5/cache > predict.log 2>&1
+```
+
+출력을 파일로만 보내면 Jupyter 화면 부담이 적다. 진행 상황은 `run.log`를 열거나 Terminal에서 `tail -f run.log`로 본다.
