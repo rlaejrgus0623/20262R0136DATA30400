@@ -267,3 +267,23 @@ def dual_softmax(pools, scores, n_products, tau=1.0, alpha=1.0):
     out = np.full(pools.shape, -np.inf, dtype=np.float64)
     out[rows, cols] = combined
     return out
+
+
+# ----------------------------------------------------------------------------- diagnostics
+def gold_ranks(pools, scores, gold):
+    """1-based rank of the gold product under `scores`; inf if it is not in the pool."""
+    order = np.argsort(-scores, axis=1, kind="stable")
+    ranked = np.take_along_axis(pools, order, axis=1)
+    hit = ranked == gold[:, None]
+    return np.where(hit.any(axis=1), hit.argmax(axis=1) + 1, np.inf)
+
+
+def rank_report(ranks, ks=(1, 5, 10, 20, 30, 50, 100)):
+    report = {f"R@{k}": float(np.mean(ranks <= k)) for k in ks}
+    report["in_pool"] = float(np.mean(np.isfinite(ranks)))
+    bins = [(1, 1), (2, 5), (6, 10), (11, 30), (31, 50), (51, 100), (101, np.inf)]
+    report["rank_histogram"] = {
+        (f"{a}" if a == b else f"{a}-{int(b) if np.isfinite(b) else 'inf'}"): float(np.mean((ranks >= a) & (ranks <= b)))
+        for a, b in bins}
+    report["rank_histogram"]["not_in_pool"] = float(np.mean(~np.isfinite(ranks)))
+    return report

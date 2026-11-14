@@ -22,7 +22,8 @@ from threadpoolctl import threadpool_limits
 from torch.nn import functional as F
 from transformers import AutoModel, AutoTokenizer, get_linear_schedule_with_warmup
 
-from ranking import (CategoryModel, LexicalIndex, build_pools, dual_softmax, metadata,
+from ranking import (CategoryModel, LexicalIndex, build_pools, dual_softmax, gold_ranks, metadata,
+                     rank_report,
                      mine_negatives, recall_at_10, reviews, rrf_scores, top_items, tune_weights,
                      weighted_scores)
 
@@ -266,6 +267,69 @@ def method_predictions(pools, z, names, weights):
     return preds
 
 
+def diagnose(args, rows, review_texts, gold, pools, z, names, weights, category, catalog, lookup,
+             fit_items):
+    """Where does the gold product end up on holdout, and what do the misses look like?"""
+    valid = pools >= 0
+    scores = {"fused": weighted_scores(pools, z, names, weights),
+              "rrf": rrf_scores(pools, z, names, RRF_WEIGHTS)}
+    for i, name in enumerate(names):
+        scores[name] = np.where(valid, z[..., i].astype(np.float32), -np.inf)
+    ranks = {m: gold_ranks(pools, s, gold) for m, s in scores.items()}
+    report = {"holdout_queries": len(rows), "methods": {m: rank_report(r) for m, r in ranks.items()}}
+
+    fused_top = top_items(pools, scores["fused"], 10)
+    miss = ranks["fused"] > 10
+    known = {lookup[r["item_id"]]: r["category_path"] for r in rows}
+    if category is not None:
+        item_cat = [category.classes[c] for c in category.item_probs.argmax(axis=1)]
+    def cat_of(i):
+        return known.get(i) or (item_cat[i] if category is not None else None)
+    same_cat = np.array([cat_of(t[0]) == r["category_path"] for t, r in zip(fused_top, rows)])
+    top_level = np.array([str(cat_of(t[0])).split(" > ")[0] == r["category_path"].split(" > ")[0]
+                          for t, r in zip(fused_top, rows)])
+    length = np.array([sum(len(x) for x in g) for g in review_texts])
+    quart = np.quantile(length, [0.25, 0.5, 0.75])
+    groups = np.digitize(length, quart)
+    report["misses"] = {
+        "share_of_queries": float(miss.mean()),
+        "top1_same_leaf_category": float(same_cat[miss].mean()),
+        "top1_same_top_category": float(top_level[miss].mean()),
+        "top1_is_fit_product": float(np.mean([t[0] in fit_items for t in fused_top[miss]])),
+        "gold_in_top50_but_not_top10": float(np.mean((ranks["fused"] > 10) & (ranks["fused"] <= 50))),
+    }
+    report["hits"] = {"top1_same_leaf_category": float(same_cat[~miss].mean())}
+    report["recall10_by_review_length_quartile"] = {
+        f"Q{q + 1}": float(np.mean(ranks["fused"][groups == q] <= 10)) for q in range(4)}
+    report["review_length_quartile_cutoffs_chars"] = [float(x) for x in quart]
+    (args.output / "diagnostics.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+    def title(i):
+        return (catalog[i].get("title") or "")[:150]
+    lines, rng = [], np.random.default_rng(SEED)
+    for label, mask in (("MISS (gold not in top-10)", miss), ("HIT", ~miss)):
+        picks = rng.choice(np.where(mask)[0], size=min(15 if label.startswith("MISS") else 5, mask.sum()),
+                           replace=False)
+        for q in picks:
+            r = rows[q]
+            rank = ranks["fused"][q]
+            lines.append(f"=== {label} | {r['query_id']} | gold rank {rank if np.isfinite(rank) else '>pool'}"
+                         f" | {r['category_path']}")
+            lines += [f"  review: {x[:200]}" for x in review_texts[q]]
+            lines.append(f"  GOLD  : {title(gold[q])}")
+            lines += [f"  TOP{k + 1}  : {title(i)}  [{cat_of(i)}]" for k, i in enumerate(fused_top[q][:3])]
+            lines.append("")
+    (args.output / "case_study.txt").write_text("\n".join(lines), encoding="utf-8")
+    log("Diagnostics (holdout, fused): " + json.dumps(
+        {k: round(v, 4) for k, v in report["methods"]["fused"].items() if k != "rank_histogram"}))
+    log("Gold rank histogram (fused): " + json.dumps(
+        {k: round(v, 4) for k, v in report["methods"]["fused"]["rank_histogram"].items()}))
+    log("Misses: " + json.dumps({k: round(v, 4) for k, v in report["misses"].items()}))
+    log("R@10 by review length quartile: " + json.dumps(
+        {k: round(v, 4) for k, v in report["recall10_by_review_length_quartile"].items()}))
+    log(f"Wrote {args.output / 'diagnostics.json'} and {args.output / 'case_study.txt'}")
+
+
 # ----------------------------------------------------------------------------- main flow
 def run(args):
     rng = np.random.default_rng(SEED)
@@ -421,6 +485,9 @@ def run(args):
     log("Tune Recall@10:    " + json.dumps({k: round(v, 4) for k, v in tune_scores.items()}))
     log("Holdout Recall@10: " + json.dumps({k: round(v, 4) for k, v in hold_scores.items()}))
     log(f"Selected method: {selected}; fusion weights: {weights}; best epoch: {best_epoch}")
+    if args.diagnose:
+        diagnose(args, hold, review_groups[2], gold_hold, pools_hold, z_hold, names, weights,
+                 category, catalog, lookup, {lookup[r["item_id"]] for r in fit})
     del pools_tune, z_tune, pools_hold, z_hold, val_docs, val_q
 
     metrics = {
@@ -567,6 +634,8 @@ def main():
                         help="Share pretrained/mining embeddings between runs (e.g. outputs_e5/cache).")
     parser.add_argument("--quick", action="store_true", help="Small smoke test; never submit its CSVs.")
     parser.add_argument("--validate-only", action="store_true")
+    parser.add_argument("--diagnose", action="store_true",
+                        help="Write holdout rank analysis (diagnostics.json, case_study.txt).")
     args = parser.parse_args()
     if not (args.student_id or args.quick or args.validate_only):
         parser.error("--student-id is required when generating a submission.")
