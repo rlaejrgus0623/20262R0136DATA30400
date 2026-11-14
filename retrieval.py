@@ -6,6 +6,7 @@ import json
 import os
 import random
 import re
+import resource
 import shutil
 import time
 from pathlib import Path
@@ -58,7 +59,9 @@ def metadata(row):
 
 
 def top(scores, count):
-    return np.argsort(-scores, kind="stable")[:count]
+    # .copy(): a slice is a view that keeps the whole argsort array (50k ints) alive.
+    # Kept per test query x 5 methods this grew to ~40 GB and crashed the 30 GB instance.
+    return np.argsort(-scores, kind="stable")[:count].copy()
 
 
 class LexicalIndex:
@@ -213,28 +216,49 @@ def fuse(rankings, weights, size):
     return top(score, 10)
 
 
-def rank_queries(lexical, texts, base_queries, base_docs, tuned_queries, tuned_docs, device):
+def rank_queries(lexical, texts, base_queries, base_docs, tuned_queries, tuned_docs, device,
+                 checkpoint=None, chunk=2000):
+    """Rank queries with every method. With `checkpoint` (a folder), results are saved every
+    `chunk` queries and finished chunks are reused, so an interrupted run resumes where it stopped."""
     results = {name: [] for name in METHODS}
     base_docs = base_docs.to(device)
     tuned_docs = tuned_docs.to(device)
     pool = min(100, len(base_docs))
     began = time.time()
-    for start in range(0, len(texts), 32):
-        if len(texts) > 5000 and start % 3200 == 0:
-            print(f"Ranking {start}/{len(texts)} ({time.time() - began:.0f}s)", flush=True)
-        stop = start + 32
-        block = texts[start:stop]
-        scores = (
-            lexical.word_scores(block),
-            lexical.char_scores(block),
-            (base_queries[start:stop].to(device) @ base_docs.T).cpu().numpy(),
-            (tuned_queries[start:stop].to(device) @ tuned_docs.T).cpu().numpy(),
-        )
-        for row in zip(*scores):
-            rankings = [top(channel, pool) for channel in row]
-            for name, order in zip(METHODS[:4], rankings):
-                results[name].append(order[:10])
-            results["hybrid"].append(fuse(rankings, (1.0, 0.5, 0.5, 1.5), len(base_docs)))
+    if checkpoint is not None:
+        checkpoint.mkdir(parents=True, exist_ok=True)
+    for c_start in range(0, len(texts), chunk):
+        c_stop = min(c_start + chunk, len(texts))
+        saved = checkpoint / f"chunk_{c_start:06d}_{c_stop:06d}.npz" if checkpoint else None
+        if saved is not None and saved.exists():
+            part = np.load(saved)
+            for name in METHODS:
+                results[name].extend(part[name])
+            print(f"Ranking {c_stop}/{len(texts)}: loaded saved chunk", flush=True)
+            continue
+        part = {name: [] for name in METHODS}
+        for start in range(c_start, c_stop, 32):
+            stop = min(start + 32, c_stop)
+            block = texts[start:stop]
+            scores = (
+                lexical.word_scores(block),
+                lexical.char_scores(block),
+                (base_queries[start:stop].to(device) @ base_docs.T).cpu().numpy(),
+                (tuned_queries[start:stop].to(device) @ tuned_docs.T).cpu().numpy(),
+            )
+            for row in zip(*scores):
+                rankings = [top(channel, pool) for channel in row]
+                for name, order in zip(METHODS[:4], rankings):
+                    part[name].append(order[:10])
+                part["hybrid"].append(fuse(rankings, (1.0, 0.5, 0.5, 1.5), len(base_docs)))
+        if saved is not None:
+            np.savez(saved, **{name: np.stack(rows) for name, rows in part.items()})
+        for name in METHODS:
+            results[name].extend(part[name])
+        if len(texts) > 5000:
+            peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024 / 1024
+            print(f"Ranking {c_stop}/{len(texts)} ({time.time() - began:.0f}s, peak RAM {peak:.1f} GB)",
+                  flush=True)
     return {name: np.stack(rows) for name, rows in results.items()}
 
 
@@ -401,7 +425,8 @@ def run(args):
     if not args.validate_only:
         tuned_test = encode(model, tokenizer, query_tokens[3], args, device, "finetuned test")
         predictions = rank_queries(
-            lexical, texts[3], base_queries[2], base_docs, tuned_test, best_docs, device
+            lexical, texts[3], base_queries[2], base_docs, tuned_test, best_docs, device,
+            checkpoint=(args.cache_dir / "rank_test") if args.cache_dir else None,
         )
         for name, rankings in predictions.items():
             filename = (
