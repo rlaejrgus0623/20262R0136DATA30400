@@ -20,11 +20,12 @@ import numpy as np
 import torch
 from threadpoolctl import threadpool_limits
 from torch.nn import functional as F
-from transformers import AutoModel, AutoTokenizer, get_linear_schedule_with_warmup
+from transformers import (AutoModel, AutoModelForSequenceClassification, AutoTokenizer,
+                          get_linear_schedule_with_warmup)
 
-from ranking import (CategoryModel, LexicalIndex, build_pools, dual_softmax, gold_ranks, metadata,
-                     rank_report,
-                     mine_negatives, recall_at_10, reviews, rrf_scores, top_items, tune_weights,
+from ranking import (CategoryModel, LexicalIndex, build_pools, combine_rerank, dual_softmax,
+                     gold_ranks, metadata, mine_negatives, rank_report, recall_at_10, reviews,
+                     rrf_scores, top_candidates, top_items, tune_lambda, tune_weights,
                      weighted_scores)
 
 SEED = 42
@@ -42,9 +43,12 @@ MODEL_PRESETS = {
     "intfloat/e5-base-v2": {"revision": None, "query_prefix": "query:", "passage_prefix": "passage: "},
 }
 BASE_MODEL = "facebook/contriever-msmarco"
+# Reranker: cross-encoder trained on MS MARCO passage ranking only; its MiniLM base was distilled
+# on general text (Wikipedia, BookCorpus, OpenWebText2, CC-News, Stories). No Amazon product data.
+RERANK_MODEL = "cross-encoder/ms-marco-MiniLM-L6-v2"
 CHANNELS = ("bm25", "character", "pretrained", "finetuned", "category")
 RRF_WEIGHTS = {"bm25": 1.0, "character": 0.5, "pretrained": 0.5, "finetuned": 1.5}  # v1 hybrid
-METHODS = CHANNELS + ("rrf", "fused")
+METHODS = CHANNELS + ("rrf", "fused", "rerank")
 
 
 def log(message):
@@ -228,6 +232,117 @@ def train_epochs(model, tokenizer, tokens, product_tokens, gold, negatives, epoc
                     optimizer, args, device, rng, epoch, scheduler)
         if on_epoch_end is not None:
             on_epoch_end(epoch)
+    del optimizer
+
+
+# ----------------------------------------------------------------------------- reranker
+def budget_tokens(tokenizer, groups, max_length):
+    """Review token ids (no special tokens) sharing `max_length` tokens across the reviews."""
+    out, sep = [], tokenizer.sep_token_id
+    for start in range(0, len(groups), 256):
+        block = groups[start:start + 256]
+        flat = [review for group in block for review in group]
+        tokens = iter(tokenizer(flat, add_special_tokens=False, truncation=True,
+                                max_length=max_length)["input_ids"])
+        for group in block:
+            parts = [part for part in (next(tokens) for _ in group) if part]
+            budget = max_length - max(len(parts) - 1, 0)
+            lengths = [0] * len(parts)
+            for allocated, index in enumerate(sorted(range(len(parts)), key=lambda i: len(parts[i]))):
+                lengths[index] = min(budget // (len(parts) - allocated), len(parts[index]))
+                budget -= lengths[index]
+            sequence = []
+            for index, (part, length) in enumerate(zip(parts, lengths)):
+                if index:
+                    sequence.append(sep)
+                sequence.extend(part[:length])
+            out.append(sequence)
+    return out
+
+
+class Reranker:
+    """Cross-encoder: reads [CLS] reviews [SEP] product [SEP] together and outputs one score."""
+
+    def __init__(self, source, device, args):
+        local = Path(str(source)).exists()
+        options = {"local_files_only": True if local else args.local_files_only}
+        self.tokenizer = AutoTokenizer.from_pretrained(source, **options)
+        self.model = AutoModelForSequenceClassification.from_pretrained(
+            source, num_labels=1, use_safetensors=True, **options).to(device)
+        self.device = device
+
+    def products(self, fields, max_length):
+        ids = []
+        for start in range(0, len(fields), 512):
+            texts = [" | ".join(part for part in parts if part) for parts in fields[start:start + 512]]
+            ids.extend(self.tokenizer(texts, add_special_tokens=False, truncation=True,
+                                      max_length=max_length)["input_ids"])
+        return ids
+
+    def logits(self, queries, products):
+        cls, sep = self.tokenizer.cls_token_id, self.tokenizer.sep_token_id
+        rows = [[cls] + q + [sep] + p + [sep] for q, p in zip(queries, products)]
+        width = max(len(r) for r in rows)
+        ids = np.zeros((len(rows), width), dtype=np.int64)
+        mask = np.zeros_like(ids)
+        types = np.zeros_like(ids)
+        for i, (row, q) in enumerate(zip(rows, queries)):
+            ids[i, :len(row)] = row
+            mask[i, :len(row)] = 1
+            types[i, len(q) + 2:len(row)] = 1
+        batch = {"input_ids": torch.as_tensor(ids, device=self.device),
+                 "attention_mask": torch.as_tensor(mask, device=self.device),
+                 "token_type_ids": torch.as_tensor(types, device=self.device)}
+        with torch.autocast(self.device.type, dtype=torch.bfloat16,
+                            enabled=self.device.type == "cuda" and torch.cuda.is_bf16_supported()):
+            return self.model(**batch).logits.float().reshape(-1)
+
+    def save(self, path):
+        self.model.save_pretrained(path, safe_serialization=True)
+        self.tokenizer.save_pretrained(path)
+
+
+@torch.inference_mode()
+def rerank_scores(reranker, queries, products, items, batch=256, label=""):
+    reranker.model.eval()
+    out = np.full(items.shape, -np.inf, dtype=np.float32)
+    rows, cols = np.nonzero(items >= 0)
+    for start in range(0, len(rows), batch):
+        r, c = rows[start:start + batch], cols[start:start + batch]
+        out[r, c] = reranker.logits([queries[i] for i in r], [products[i] for i in items[r, c]]).cpu().numpy()
+        if start % (batch * 200) == 0:
+            log(f"Reranking {label}: {start}/{len(rows)} pairs")
+    return out
+
+
+def train_reranker(reranker, queries, products, gold, negatives, args, rng, on_epoch_end):
+    group = args.rerank_group
+    steps = args.rerank_epochs * ((len(gold) + args.rerank_batch - 1) // args.rerank_batch)
+    optimizer = torch.optim.AdamW(reranker.model.parameters(), lr=args.rerank_lr, weight_decay=0.01)
+    scheduler = get_linear_schedule_with_warmup(optimizer, int(0.1 * steps), max(steps, 1))
+    target_zero = None
+    for epoch in range(1, args.rerank_epochs + 1):
+        reranker.model.train()
+        order = rng.permutation(len(gold))
+        total = 0.0
+        for step, start in enumerate(range(0, len(order), args.rerank_batch), 1):
+            rows = order[start:start + args.rerank_batch]
+            items = np.stack([np.r_[gold[r], rng.choice(negatives[r], size=group - 1,
+                                                         replace=len(negatives[r]) < group - 1)]
+                              for r in rows])
+            logits = reranker.logits([queries[r] for r in rows for _ in range(group)],
+                                     [products[i] for i in items.ravel()]).reshape(len(rows), group)
+            target_zero = torch.as_tensor(np.zeros(len(rows), dtype=np.int64), device=reranker.device)
+            loss = F.cross_entropy(logits, target_zero)  # gold is always column 0
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(reranker.model.parameters(), 1.0)
+            optimizer.step()
+            scheduler.step()
+            total += float(loss.detach())
+            if step % 200 == 0 or start + len(rows) == len(order):
+                log(f"Reranker epoch {epoch}, {start + len(rows)}/{len(order)}, loss={total / step:.4f}")
+        on_epoch_end(epoch)
     del optimizer
 
 
@@ -485,6 +600,60 @@ def run(args):
     log("Tune Recall@10:    " + json.dumps({k: round(v, 4) for k, v in tune_scores.items()}))
     log("Holdout Recall@10: " + json.dumps({k: round(v, 4) for k, v in hold_scores.items()}))
     log(f"Selected method: {selected}; fusion weights: {weights}; best epoch: {best_epoch}")
+
+    reranker, rerank_info = None, {}
+    if args.rerank:
+        log(f"Preparing reranker {args.rerank_model}...")
+        reranker = Reranker(args.rerank_model, device, args)
+        rerank_queries = [budget_tokens(reranker.tokenizer, groups, args.rerank_query_length)
+                          for groups in review_groups]
+        rerank_products = reranker.products(fields, args.rerank_product_length)
+        fit_q = encode(model, tokenizer, query_tokens[0], args, device, "validation fit queries")
+        dense_negs = mine_model_negatives(fit_q, val_docs, gold_fit, device,
+                                          args.rerank_skip, args.rerank_neg_depth)
+        rerank_negs = [np.unique(np.r_[a, b]) for a, b in
+                       zip(mine_negatives(lexical, texts[0], gold_fit), dense_negs)]
+        del fit_q
+        k = args.rerank_depth
+        tune_items, tune_first = top_candidates(pools_tune, weighted_scores(pools_tune, z_tune, names, weights), k)
+        hold_items, hold_first = top_candidates(pools_hold, weighted_scores(pools_hold, z_hold, names, weights), k)
+        log(f"Gold within the top {k} fused candidates: tune {np.mean((tune_items == gold_tune[:, None]).any(1)):.4f}, "
+            f"holdout {np.mean((hold_items == gold_hold[:, None]).any(1)):.4f}")
+        state = {"best": tune_scores["fused"], "epoch": 0, "lambda": None, "by_epoch": []}
+
+        def evaluate_reranker(epoch):
+            ce = rerank_scores(reranker, rerank_queries[1], rerank_products, tune_items, label="tune")
+            lam, score = tune_lambda(tune_items, ce, tune_first, gold_tune)
+            only = recall_at_10(top_items(tune_items, combine_rerank(tune_items, ce, tune_first, 0.0)), gold_tune)
+            state["by_epoch"].append({"epoch": epoch, "tune_recall_at_10": score, "lambda": lam,
+                                      "reranker_only_tune_recall_at_10": only})
+            log(f"Reranker epoch {epoch} tune Recall@10: {score:.4f} (lambda={lam}; reranker alone {only:.4f}; "
+                f"fused {tune_scores['fused']:.4f})")
+            if score > state["best"] + 1e-9:
+                state.update(best=score, epoch=epoch, **{"lambda": lam})
+                reranker.save(args.output / "reranker")
+
+        log(f"Training the reranker on {len(fit)} fit queries ({args.rerank_group} products per query)...")
+        train_reranker(reranker, rerank_queries[0], rerank_products, gold_fit, rerank_negs, args, rng,
+                       evaluate_reranker)
+        rerank_info = {"epoch": state["epoch"], "lambda": state["lambda"], "by_epoch": state["by_epoch"],
+                       "depth": k}
+        if state["epoch"] > 0:
+            del reranker
+            reranker = Reranker(args.output / "reranker", device, args)
+            ce = rerank_scores(reranker, rerank_queries[2], rerank_products, hold_items, label="holdout")
+            tune_scores["rerank"] = state["best"]
+            hold_scores["rerank"] = recall_at_10(
+                top_items(hold_items, combine_rerank(hold_items, ce, hold_first, state["lambda"])), gold_hold)
+            if args.method == "auto":
+                selected = max(tune_scores, key=tune_scores.get)
+            log(f"Reranker: tune {tune_scores['rerank']:.4f}, holdout {hold_scores['rerank']:.4f} "
+                f"(fused: tune {tune_scores['fused']:.4f}, holdout {hold_scores['fused']:.4f}); selected={selected}")
+        else:
+            log("Reranker never beat the fused ranking on tune: not used.")
+            del reranker
+            reranker = None
+
     if args.diagnose:
         diagnose(args, hold, review_groups[2], gold_hold, pools_hold, z_hold, names, weights,
                  category, catalog, lookup, {lookup[r["item_id"]] for r in fit})
@@ -497,6 +666,7 @@ def run(args):
         "bm25_k1": args.bm25_k1, "bm25_b": args.bm25_b, "category": args.category,
         "best_epoch": best_epoch, "epoch_scores": epoch_scores, "selected_method": selected,
         "fusion_weights": weights, "tune_recall_at_10": tune_scores, "holdout_recall_at_10": hold_scores,
+        "reranker": rerank_info,
         "fit_rows": len(fit), "tune_rows": len(tune), "holdout_rows": len(hold), "quick": args.quick,
     }
     (args.output / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
@@ -566,6 +736,10 @@ def run(args):
                            len(test), names_test, checkpoint=args.output / f"pools_test_{final_tag}",
                            log=log)
     preds = method_predictions(pools, z, names_test, weights)
+    if reranker is not None:
+        items, first = top_candidates(pools, weighted_scores(pools, z, names_test, weights), args.rerank_depth)
+        ce = rerank_scores(reranker, rerank_queries[3], rerank_products, items, label="test")
+        preds["rerank"] = top_items(items, combine_rerank(items, ce, first, rerank_info["lambda"]))
     for name, rankings in preds.items():
         filename = (f"SMOKE_{name}.csv" if args.quick else
                     f"{args.student_id}_final.csv" if name == selected else f"ablation_{name}.csv")
@@ -634,6 +808,18 @@ def main():
                         help="Share pretrained/mining embeddings between runs (e.g. outputs_e5/cache).")
     parser.add_argument("--quick", action="store_true", help="Small smoke test; never submit its CSVs.")
     parser.add_argument("--validate-only", action="store_true")
+    parser.add_argument("--rerank", action="store_true",
+                        help="Train a cross-encoder and rerank the top fused candidates.")
+    parser.add_argument("--rerank-model", default=RERANK_MODEL)
+    parser.add_argument("--rerank-depth", type=int, default=50, help="Fused candidates reranked per query.")
+    parser.add_argument("--rerank-epochs", type=int, default=2)
+    parser.add_argument("--rerank-lr", type=float, default=3e-5)
+    parser.add_argument("--rerank-batch", type=int, default=8, help="Queries per step.")
+    parser.add_argument("--rerank-group", type=int, default=8, help="1 gold + (group-1) negatives per query.")
+    parser.add_argument("--rerank-neg-depth", type=int, default=30)
+    parser.add_argument("--rerank-skip", type=int, default=0)
+    parser.add_argument("--rerank-query-length", type=int, default=256)
+    parser.add_argument("--rerank-product-length", type=int, default=224)
     parser.add_argument("--diagnose", action="store_true",
                         help="Write holdout rank analysis (diagnostics.json, case_study.txt).")
     args = parser.parse_args()
@@ -647,6 +833,10 @@ def main():
         parser.error("--fixed-epochs needs the full-train refit.")
     if not 0 < args.learning_rate < 1:
         parser.error("--learning-rate must be between 0 and 1.")
+    if args.rerank_query_length + args.rerank_product_length + 3 > 512:
+        parser.error("Reranker input is limited to 512 tokens (query + product + 3).")
+    if args.rerank_group < 2 or args.rerank_depth < 10:
+        parser.error("--rerank-group must be >= 2 and --rerank-depth >= 10.")
     if args.mine_depth <= args.mine_skip:
         parser.error("--mine-depth must be larger than --mine-skip.")
     with threadpool_limits(limits=args.threads):

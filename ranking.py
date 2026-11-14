@@ -287,3 +287,36 @@ def rank_report(ranks, ks=(1, 5, 10, 20, 30, 50, 100)):
         for a, b in bins}
     report["rank_histogram"]["not_in_pool"] = float(np.mean(~np.isfinite(ranks)))
     return report
+
+
+# ----------------------------------------------------------------------------- reranking
+def top_candidates(pools, scores, k):
+    """Top-k products of each query under `scores`: (items (n,k) with -1 padding, their scores)."""
+    order = np.argsort(-scores, axis=1, kind="stable")[:, :k]
+    items = np.take_along_axis(pools, order, axis=1).astype(np.int64)
+    values = np.take_along_axis(scores, order, axis=1).astype(np.float32)
+    bad = (items < 0) | ~np.isfinite(values)
+    items[bad], values[bad] = -1, -np.inf
+    return items, values
+
+
+def zscore_valid(scores, valid):
+    s = np.where(valid, scores, np.nan)
+    mean = np.nanmean(s, axis=1, keepdims=True)
+    std = np.nanstd(s, axis=1, keepdims=True) + 1e-6
+    return np.where(valid, (s - mean) / std, -np.inf)
+
+
+def combine_rerank(items, rerank, first_stage, lam):
+    """z(reranker) + lam * z(first stage) over each query's candidates."""
+    valid = items >= 0
+    return np.where(valid, zscore_valid(rerank, valid) + lam * zscore_valid(first_stage, valid), -np.inf)
+
+
+def tune_lambda(items, rerank, first_stage, gold, grid=(0, 0.1, 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 5)):
+    best = (-1.0, None)
+    for lam in grid:
+        score = recall_at_10(top_items(items, combine_rerank(items, rerank, first_stage, lam)), gold)
+        if score > best[0] + 1e-9:
+            best = (score, float(lam))
+    return best[1], best[0]
