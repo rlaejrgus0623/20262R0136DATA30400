@@ -6,6 +6,8 @@ import json
 import os
 import random
 import re
+import shutil
+import time
 from pathlib import Path
 
 os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
@@ -141,13 +143,25 @@ def embed(model, tokenizer, token_ids, device):
 
 @torch.inference_mode()
 def encode(model, tokenizer, tokens, args, device, label):
+    # Optional on-disk cache (only used with --cache-dir, i.e. prediction runs): if ranking
+    # crashes, a rerun skips the slow GPU encoding. Delete the folder after changing the model.
+    cache = None
+    if getattr(args, "cache_dir", None):
+        cache = args.cache_dir / (re.sub(r"[^A-Za-z0-9]+", "_", label) + ".pt")
+        if cache.exists():
+            print(f"Loaded cached embeddings: {cache.name}", flush=True)
+            return torch.load(cache)
     model.eval()
     batches = []
     for start in range(0, len(tokens), args.encode_batch):
         if start == 0 or start % (args.encode_batch * 200) == 0:
             print(f"Encoding {label}: {start}/{len(tokens)}", flush=True)
         batches.append(embed(model, tokenizer, tokens[start:start + args.encode_batch], device).cpu())
-    return torch.cat(batches)
+    result = torch.cat(batches)
+    if cache is not None:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(result, cache)
+    return result
 
 
 def mine_negatives(lexical, text, gold, count=8):
@@ -204,7 +218,10 @@ def rank_queries(lexical, texts, base_queries, base_docs, tuned_queries, tuned_d
     base_docs = base_docs.to(device)
     tuned_docs = tuned_docs.to(device)
     pool = min(100, len(base_docs))
+    began = time.time()
     for start in range(0, len(texts), 32):
+        if len(texts) > 5000 and start % 3200 == 0:
+            print(f"Ranking {start}/{len(texts)} ({time.time() - began:.0f}s)", flush=True)
         stop = start + 32
         block = texts[start:stop]
         scores = (
@@ -258,6 +275,9 @@ def run(args):
     torch.set_num_threads(args.threads)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Device: {device}", flush=True)
+    for path in ("/", str(args.output.resolve().parent)):
+        total, used, free = shutil.disk_usage(path)
+        print(f"Disk {path}: {free / 1e9:.1f} GB free of {total / 1e9:.1f} GB", flush=True)
     catalog, train, test = [
         json.loads((args.data / filename).read_text(encoding="utf-8"))
         for filename in ("catalog.json", "train_gold.json", "test_queries.json")
@@ -389,6 +409,7 @@ def run(args):
                 f"{args.student_id}_final.csv" if name == selected else f"ablation_{name}.csv"
             )
             save_csv(args.output / filename, test, rankings, item_ids)
+            print(f"Saved {args.output / filename}", flush=True)
     metrics = {
         "model": args.model, "revision": load_options.get("revision"),
         "seed": SEED, "quick": args.quick,
@@ -424,6 +445,8 @@ def main():
                         help="Skip tuning and refit on all data for this many epochs (resume shortcut).")
     parser.add_argument("--predict-from", type=Path, default=None,
                         help="Skip all training; load this saved model (e.g. outputs_e5/full_model) and predict.")
+    parser.add_argument("--cache-dir", type=Path, default=None,
+                        help="Cache embeddings here (use with --predict-from; delete if the model changes).")
     parser.add_argument("--fixed-method", choices=METHODS, default="hybrid",
                         help="Method whose CSV becomes <id>_final.csv when --fixed-epochs is used.")
     parser.add_argument("--quick", action="store_true", help="Small smoke test; never submit its CSVs.")
