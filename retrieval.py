@@ -267,8 +267,29 @@ class Reranker:
         local = Path(str(source)).exists()
         options = {"local_files_only": True if local else args.local_files_only}
         self.tokenizer = AutoTokenizer.from_pretrained(source, **options)
-        self.model = AutoModelForSequenceClassification.from_pretrained(
-            source, num_labels=1, use_safetensors=True, **options).to(device)
+        try:
+            model = AutoModelForSequenceClassification.from_pretrained(
+                source, num_labels=1, use_safetensors=True, **options)
+        except (OSError, EnvironmentError) as error:
+            if local:
+                raise
+            # Some repos keep only pytorch_model.bin on main (refused by transformers>=4.50 with
+            # torch<2.6); Hugging Face's SFconvertbot PR holds the same weights as safetensors.
+            log(f"No safetensors on main ({error.__class__.__name__}); trying the safetensors PR branch")
+            model = None
+            for revision in ("refs/pr/1", "refs/pr/2"):
+                try:
+                    model = AutoModelForSequenceClassification.from_pretrained(
+                        source, num_labels=1, use_safetensors=True, revision=revision, **options)
+                    log(f"Loaded {source} at {revision}")
+                    break
+                except (OSError, EnvironmentError):
+                    continue
+            if model is None:
+                raise
+        if args.rerank_grad_checkpointing:
+            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        self.model = model.to(device)
         self.device = device
 
     def products(self, fields, max_length):
@@ -819,6 +840,8 @@ def main():
     parser.add_argument("--rerank-neg-depth", type=int, default=30)
     parser.add_argument("--rerank-skip", type=int, default=0)
     parser.add_argument("--rerank-query-length", type=int, default=256)
+    parser.add_argument("--rerank-grad-checkpointing", action="store_true",
+                        help="Less GPU memory for large rerankers, ~30%% slower.")
     parser.add_argument("--rerank-product-length", type=int, default=224)
     parser.add_argument("--diagnose", action="store_true",
                         help="Write holdout rank analysis (diagnostics.json, case_study.txt).")
