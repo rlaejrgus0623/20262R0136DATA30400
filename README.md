@@ -2,7 +2,7 @@
 
 같은 상품의 리뷰 5개를 받아, 상품 5만 개의 카탈로그에서 해당 상품일 가능성이 높은 상품 ID 10개를 찾는다. 평가 지표는 Recall@10이다.
 
-**최고 점수: Kaggle public Recall@10 0.71094** (`outputs_v2/학번_final.csv`)
+**최고 점수: Kaggle public Recall@10 0.72071** (`outputs_v3/학번_final.csv`)
 
 ## 결과
 
@@ -10,7 +10,8 @@
 |---|---|---|---|
 | v0 (`0659c19`) | e5-small-v2 파인튜닝, BM25 기본값, 배치 8, RRF | – | 0.62 |
 | v1 (`kaggle-0.6645` 브랜치) | contriever-msmarco, BM25 튜닝, 배치 64, train 전체 재학습, RRF | 0.6245 | 0.6645 |
-| **v2 (`kaggle-0.7109` 브랜치, `main`)** | **모델이 뽑은 hard negative로 2라운드 학습, tune에서 찾은 가중치로 점수 결합, 카테고리 채널** | **0.661** | **0.71094** |
+| v2 (`kaggle-0.7109` 브랜치) | 모델이 뽑은 hard negative로 2라운드 학습, tune에서 찾은 가중치로 점수 결합, 카테고리 채널 | 0.661 | 0.71094 |
+| **v3 (`kaggle-0.7207` 브랜치, `main`)** | **cross-encoder로 상위 50개 재정렬** | **0.6705** | **0.72071** |
 
 방식별 Recall@10 (holdout 2,000개, 학습·선택에 쓰지 않은 상품):
 
@@ -19,9 +20,24 @@
 | v1 | 0.475 | 0.341 | 0.411 | 0.578 | – | **0.6245** | – |
 | v2 | 0.4745 | 0.341 | 0.412 | 0.633 | 0.063 | 0.615 | **0.661** |
 
+v3 재정렬 (holdout): 가중합 0.661 → **재정렬 결합 0.6705** (+0.95%p). Kaggle public도 0.71094 → 0.72071 (+0.98%p)로 같은 폭이 올랐다.
+
 - 2라운드 학습: 파인튜닝 단독 0.578 → 0.633 (+5.5%p). tune 기준 epoch 0(시작 모델) 0.595 → epoch 1 0.633 → epoch 2 0.6385.
 - 점수 결합: 같은 v2 모델에서 RRF 0.615 → 가중합 0.661 (+4.6%p). 찾은 가중치는 파인튜닝 3.0, BM25 0.25, 카테고리 0.25, 문자 0.1, 사전학습 0.1이다.
+- 재정렬: cross-encoder 단독은 tune 0.6375로 파인튜닝 bi-encoder 단독(0.6375)과 비슷하지만, 둘을 섞으면(λ=1.0) tune 0.674 → 0.695가 된다. 두 모델이 서로 다른 실수를 해서 보완된다. epoch 1 → 2에서 loss(1.64 → 1.40)와 tune 점수(0.690 → 0.695)가 계속 올라, 학습을 더 하면 오를 여지가 있다.
 - holdout 2,000개의 표준오차는 약 ±1%p다.
+
+### 오류 분석 (v2 가중합, holdout)
+
+| 정답 순위 | 1 | 2~5 | 6~10 | 11~30 | 31~50 | 51~100 | 100 밖 | 후보 밖 |
+|---|---|---|---|---|---|---|---|---|
+| 비율 | 34.4% | 22.1% | 9.7% | 15.4% | 6.7% | 5.1% | 6.8% | 3.3% |
+
+- 정답이 상위 50개에 있는 비율은 88.2%로, R@10(66.1%)보다 22%p 높다. 후보를 못 찾는 것보다 순위를 잘못 매기는 경우가 더 많아서, v3에서 재정렬을 추가했다.
+- 틀린 쿼리의 72%는 정답과 **같은 세부 카테고리**의 상품을 1위로 골랐다(대분류 기준 96.5%). 비슷한 상품끼리 헷갈리는 오류가 대부분이다.
+- 리뷰가 가장 짧은 25% 쿼리는 R@10 0.606으로, 나머지(0.66~0.70)보다 낮다.
+- 틀린 쿼리에서 1위로 고른 상품의 49.7%가 학습에 쓴 상품이다(카탈로그 비율은 32%). 학습한 상품 쪽으로 치우치는 경향이 있다.
+- `--diagnose`로 다시 만들 수 있다(`diagnostics.json`, `case_study.txt`).
 
 ### 평가 원칙
 
@@ -29,7 +45,7 @@ Kaggle public 리더보드는 test의 약 50%로 계산되고, 최종 순위는 
 
 - epoch, 결합 방식, 가중치는 모두 **tune 구간**에서 고른다.
 - 성능은 **holdout 구간**으로 판단한다.
-- 리더보드는 holdout에서 고른 결과가 test에서도 같은 방향인지 확인하는 데만 쓴다. v0 → v1 → v2 동안 holdout과 리더보드는 같은 방향으로 움직였다.
+- 리더보드는 holdout에서 고른 결과가 test에서도 같은 방향인지 확인하는 데만 쓴다. v0 → v1 → v2 → v3 동안 holdout과 리더보드는 같은 방향으로 움직였다.
 
 ## 최고 점수 재현
 
@@ -41,8 +57,9 @@ bash run_all.sh 학번
 ```
 
 - 1단계(L4 GPU 기준 약 3시간): BM25 hard negative로 파인튜닝한다. 결과로 `outputs_e5/finetuned_model`(fit 구간만 학습)과 `outputs_e5/full_model`(train 전체 학습)이 생긴다.
-- 2단계(약 1~3시간): 두 모델에서 시작해 2라운드 학습을 하고 점수를 결합한다. 결과로 `outputs_v2/학번_final.csv`가 생긴다.
-- 1단계 모델이 이미 있으면 1단계는 건너뛴다. GPU 연산의 비결정성 때문에 점수가 조금 다를 수 있다.
+- 2단계(약 1~3시간): 두 모델에서 시작해 2라운드 학습을 하고 점수를 결합한다. 결과로 `outputs_v2/finetuned_model`, `outputs_v2/full_model`이 생긴다.
+- 3단계(약 1~2시간): 2단계 모델의 결합 결과 상위 50개를 cross-encoder로 재정렬한다. 결과로 `outputs_v3/학번_final.csv`(제출 파일)가 생긴다.
+- 이전 단계 모델이 이미 있으면 그 단계는 건너뛴다. GPU 연산의 비결정성 때문에 점수가 조금 다를 수 있다.
 
 ## 방법
 
@@ -53,7 +70,9 @@ bash run_all.sh 학번
           ├─ 파인튜닝 Contriever (2라운드)
           └─ 카테고리 일치도 log(P(카테고리|리뷰) · P(카테고리|상품))
                     ↓ 채널별 상위 100개를 합친 후보 풀, 쿼리별 z-score
-             가중합 (가중치는 tune 구간에서 Recall@10 기준 탐색)  →  상위 10개
+             가중합 (가중치는 tune 구간에서 Recall@10 기준 탐색)
+                    ↓ 상위 50개
+             cross-encoder 재정렬: z(재정렬) + λ·z(가중합)  →  상위 10개
 ```
 
 1. **데이터 분할**: train을 상품 ID 기준으로 fit 80%, tune 10%, holdout 10%로 나눈다. tune은 epoch와 결합 가중치를 고르는 데 쓰고, holdout은 성능 확인에만 쓴다.
@@ -62,6 +81,7 @@ bash run_all.sh 학번
 4. **train 전체 재학습**: 고른 epoch 수만큼 train 20,000개 전체로 다시 학습해 test 예측에 쓴다. test 정답의 상당수(추정 약 46%)가 train 상품이라서, 학습에서 빠지는 상품이 없게 하려는 것이다.
 5. **점수 결합**: 채널 점수를 쿼리마다 카탈로그 전체 기준 z-score로 바꾼다. tune 구간에서 좌표 상승법으로 가중치를 찾고, 같은 실행 안에서 v1 방식(RRF)과 비교해 tune 점수가 더 높은 방식을 최종으로 고른다.
 6. **카테고리 채널**: 리뷰 → 카테고리, 상품 메타데이터 → 카테고리 분류기(TF-IDF + 로지스틱 회귀, 500개 클래스)를 학습한다. 라벨이 있는 상품은 out-of-fold 예측을 쓴다. 실제 라벨을 그대로 쓰면 그 상품들만 확신도가 높아져 모든 쿼리에서 순위가 올라가기 때문이다.
+7. **cross-encoder 재정렬**: bi-encoder는 리뷰와 상품을 따로 인코딩해서, 같은 카테고리의 비슷한 상품을 구분하기 어렵다. cross-encoder는 `[CLS] 리뷰(256토큰) [SEP] 제목 | 판매처 | 특징 | 설명(224토큰) [SEP]`을 한 번에 읽고 점수 하나를 낸다. fit 쿼리마다 정답 1개와 비슷한 오답 7개(2단계 모델의 상위 30위 + BM25 상위 8개)를 묶어, 정답을 고르는 softmax loss로 학습한다(배치 8쿼리, 학습률 3e-5, 2 epoch). 결합 결과 상위 50개에 대해 z(재정렬) + λ·z(가중합)으로 다시 정렬한다. epoch와 λ는 tune에서 고르며(λ=1.0), tune에서 가중합을 이기지 못하면 쓰지 않는다.
 
 ### 참고용 변형 (채점·선택에 쓰지 않음)
 
@@ -77,6 +97,7 @@ bash run_all.sh 학번
 | 모델 | 학습 데이터 | 근거 |
 |---|---|---|
 | **facebook/contriever-msmarco** (기본) | BERT-base → 영어 Wikipedia + CCNet 비지도 대조학습 → MS MARCO 파인튜닝 | [Contriever 논문](https://arxiv.org/abs/2112.09118), [GitHub](https://github.com/facebookresearch/contriever) |
+| **cross-encoder/ms-marco-MiniLM-L6-v2** (재정렬) | MiniLM(영어 Wikipedia, BookCorpus, OpenWebText2, CC-News, Stories로 학습한 모델을 증류) → MS MARCO Passage Ranking | [모델 카드](https://huggingface.co/cross-encoder/ms-marco-MiniLM-L6-v2), [MiniLM 논문](https://arxiv.org/abs/2002.10957) |
 | intfloat/e5-small-v2 (`--model`로 선택) | CCPairs(Reddit, StackExchange, Wikipedia, S2ORC, Common Crawl, 뉴스 등) → MS MARCO, NQ, NLI | [E5 논문](https://arxiv.org/abs/2212.03533) |
 
 검토 후 제외한 모델: nomic-embed-text(사전학습 데이터에 Amazon Reviews 포함), sentence-transformers `multi-qa-*`(Amazon QA 포함).
@@ -97,6 +118,8 @@ Contriever의 main 브랜치에는 `pytorch_model.bin`만 있다. 그래서 Hugg
 | v2 | 점수 가중합 결합 (tune에서 가중치 탐색) | holdout RRF 0.615 → 가중합 0.661 (같은 모델) |
 | v2 | 카테고리 채널 | 단독 0.063, 결합 가중치 0.25 |
 | v2 | CPU 순위 계산을 `ranking.py`로 분리 | torch 없이 실데이터로 테스트 가능 |
+| v3 | 오류 분석(`--diagnose`) | 정답의 22%가 11~50위, 오류의 72%가 같은 세부 카테고리 → 재정렬로 결정 |
+| v3 | cross-encoder 재정렬(`--rerank`) | holdout 0.661 → 0.6705, Kaggle 0.71094 → 0.72071 |
 
 ## AWS SageMaker에서 실행 (수업 환경: ml.g6.2xlarge, NVIDIA L4 24GB, RAM 30GB)
 
@@ -120,20 +143,23 @@ os.environ["HF_HOME"] = "/home/ec2-user/SageMaker/hf"   # 모델 캐시를 영�
     --init-model outputs_e5/finetuned_model --init-full-model outputs_e5/full_model \
     --negatives model --epochs 2 --learning-rate 1e-5 --grad-checkpointing \
     --cache-dir outputs_e5/cache --output outputs_v2 > run_v2.log 2>&1
-# 중단됐을 때: 학습된 모델로 예측만 다시 (인코딩·순위 계산 결과 재사용)
-!python retrieval.py --data data --student-id 학번 --init-model outputs_e5/finetuned_model \
-    --predict-from outputs_v2/full_model --cache-dir outputs_e5/cache --output outputs_v2 > predict.log 2>&1
+# 3단계만 (2단계 모델이 있을 때): 재정렬. 2단계의 test 인코딩·후보 점수를 복사해 재사용하면 약 20분 절약
+!mkdir -p outputs_v3 && cp -r outputs_v2/cache outputs_v2/pools_test_outputs_v2_full_model outputs_v3/
+!PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True OMP_NUM_THREADS=4 nice -n 10 python retrieval.py \
+    --data data --student-id 학번 \
+    --init-model outputs_v2/finetuned_model --epochs 0 --predict-from outputs_v2/full_model --rerank \
+    --cache-dir outputs_e5/cache --output outputs_v3 > run_v3.log 2>&1
 ```
 
-진행 상황은 Terminal에서 `tail -f run_v2.log`로 본다. 출력을 파일로만 보내면 Jupyter 화면 부담이 적다.
+진행 상황은 Terminal에서 `tail -f run_v3.log`로 본다. 출력을 파일로만 보내면 Jupyter 화면 부담이 적다.
 
-### 출력 (`outputs_v2/`)
+### 출력 (`outputs_v3/`)
 
 - `학번_final.csv`: tune 점수가 가장 높은 방식의 test 예측 (채점되는 유일한 제출 파일)
-- `ablation_*.csv`: 채널별, RRF 예측
+- `ablation_*.csv`: 채널별, RRF, 가중합 예측
 - `variant_*.csv`: 참고용 변형 (채점·선택에 쓰지 않음)
-- `metrics.json`: epoch별 tune 점수, 방식별 tune/holdout Recall@10, 결합 가중치, 선택된 방식
-- `finetuned_model/`, `full_model/`: 2라운드 모델
+- `metrics.json`: 방식별 tune/holdout Recall@10, 결합 가중치, 재정렬 epoch별 점수와 λ, 선택된 방식
+- `reranker/`: tune에서 고른 cross-encoder
 
 ## 문제 해결
 
@@ -147,7 +173,7 @@ os.environ["HF_HOME"] = "/home/ec2-user/SageMaker/hf"   # 모델 캐시를 영�
 
 | 파일 | 내용 |
 |---|---|
-| `retrieval.py` | 데이터 분할, 토큰화, Contriever 학습(1·2라운드), 인코딩, 실행 흐름 |
-| `ranking.py` | BM25·문자 TF-IDF, 카테고리 분류기, 후보 풀, 점수 결합, 가중치 탐색, dual-softmax (torch 불필요) |
+| `retrieval.py` | 데이터 분할, 토큰화, Contriever 학습(1·2라운드), cross-encoder 재정렬, 인코딩, 실행 흐름 |
+| `ranking.py` | BM25·문자 TF-IDF, 카테고리 분류기, 후보 풀, 점수 결합, 가중치 탐색, 재정렬 점수 결합, 오류 분석, dual-softmax (torch 불필요) |
 | `run_all.sh` | 최고 점수 재현 스크립트 |
 | `requirements.txt` | 패키지 버전 |
