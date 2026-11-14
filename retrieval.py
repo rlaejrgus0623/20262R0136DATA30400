@@ -1,14 +1,16 @@
-"""Train an E5 bi-encoder and retrieve ten products per review group."""
+"""Train a dense bi-encoder and retrieve ten products per review group.
+
+v2: optional second training round with hard negatives mined by the trained model itself,
+score-level fusion with weights tuned on the tune split, a category channel, and extra
+Kaggle-only variants (train-review neighbours, dual-softmax assignment).
+"""
 import argparse
 import csv
-import html
 import json
 import os
 import random
 import re
-import resource
 import shutil
-import time
 from pathlib import Path
 
 os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
@@ -16,10 +18,13 @@ os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 import numpy as np
 import torch
-from sklearn.feature_extraction.text import CountVectorizer, TfidfVectorizer
 from threadpoolctl import threadpool_limits
 from torch.nn import functional as F
 from transformers import AutoModel, AutoTokenizer, get_linear_schedule_with_warmup
+
+from ranking import (CategoryModel, LexicalIndex, build_pools, dual_softmax, metadata,
+                     mine_negatives, recall_at_10, reviews, rrf_scores, top_items, tune_weights,
+                     weighted_scores)
 
 SEED = 42
 # Training-data provenance (Honor Code: no models fine-tuned on Amazon product data)
@@ -36,65 +41,24 @@ MODEL_PRESETS = {
     "intfloat/e5-base-v2": {"revision": None, "query_prefix": "query:", "passage_prefix": "passage: "},
 }
 BASE_MODEL = "facebook/contriever-msmarco"
+CHANNELS = ("bm25", "character", "pretrained", "finetuned", "category")
+RRF_WEIGHTS = {"bm25": 1.0, "character": 0.5, "pretrained": 0.5, "finetuned": 1.5}  # v1 hybrid
+METHODS = CHANNELS + ("rrf", "fused")
+
+
+def log(message):
+    print(message, flush=True)
 
 
 def preset(model_name):
     return MODEL_PRESETS.get(model_name, {"revision": None, "query_prefix": "", "passage_prefix": ""})
-METHODS = ("bm25", "character", "pretrained", "finetuned", "hybrid")
 
 
-def clean(value):
-    if isinstance(value, list):
-        value = " ".join(map(str, value))
-    value = re.sub(r"<[^>]+>", " ", html.unescape(str(value or "")))
-    return " ".join(value.split())
+def slug(value):
+    return re.sub(r"[^A-Za-z0-9]+", "_", str(value)).strip("_")[-60:]
 
 
-def reviews(row):
-    return list(dict.fromkeys(clean(review["text"]) for review in row["reviews"]))
-
-
-def metadata(row):
-    return [clean(row.get(field)) for field in ("title", "store", "features", "description")]
-
-
-def top(scores, count):
-    # .copy(): a slice is a view that keeps the whole argsort array (50k ints) alive.
-    # Kept per test query x 5 methods this grew to ~40 GB and crashed the 30 GB instance.
-    return np.argsort(-scores, kind="stable")[:count].copy()
-
-
-class LexicalIndex:
-    def __init__(self, fields, k1=8.0, b=1.0):
-        long_text = [" ".join([t] * 3 + [s] * 2 + [f, d]) for t, s, f, d in fields]
-        self.words = CountVectorizer(ngram_range=(1, 2), min_df=2,
-                                     max_features=180000, dtype=np.float32)
-        counts = self.words.fit_transform(long_text).tocsr()
-        df = np.asarray(counts.getnnz(axis=0))
-        idf = np.log1p((counts.shape[0] - df + 0.5) / (df + 0.5))
-        length = np.asarray(counts.sum(axis=1)).ravel()
-        # k1/b tuned on a 2,000-query split: (1.2, 0.75) R@10 0.294 -> (8.0, 1.0) 0.453
-        norm = k1 * ((1 - b) + b * length / max(length.mean(), 1))
-        rows = np.repeat(np.arange(len(length)), np.diff(counts.indptr))
-        counts.data *= (k1 + 1) * idf[counts.indices] / (counts.data + norm[rows])
-        self.bm25 = counts.T.tocsr()
-
-        self.chars = TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 5),
-                                    min_df=2, max_features=120000,
-                                    sublinear_tf=True, dtype=np.float32)
-        self.char_index = self.chars.fit_transform(
-            [f"{t} {s}" for t, s, _, _ in fields]
-        ).T.tocsr()
-
-    def word_scores(self, texts):
-        queries = self.words.transform(texts)
-        queries.data = 1 + np.log(queries.data)
-        return (queries @ self.bm25).toarray()
-
-    def char_scores(self, texts):
-        return (self.chars.transform(texts) @ self.char_index).toarray()
-
-
+# ----------------------------------------------------------------------------- tokens
 def tokenize_reviews(tokenizer, groups, max_length, query_prefix=""):
     """Share the token budget across reviews so each nonempty review contributes."""
     prefix = tokenizer.encode(query_prefix, add_special_tokens=False) if query_prefix else []
@@ -133,6 +97,7 @@ def tokenize_products(tokenizer, fields, max_length, passage_prefix=""):
     return encoded
 
 
+# ----------------------------------------------------------------------------- encoder
 def embed(model, tokenizer, token_ids, device):
     batch = tokenizer.pad({"input_ids": token_ids}, padding=True, return_tensors="pt")
     batch = {name: tensor.to(device) for name, tensor in batch.items()}
@@ -145,20 +110,17 @@ def embed(model, tokenizer, token_ids, device):
 
 
 @torch.inference_mode()
-def encode(model, tokenizer, tokens, args, device, label):
-    # Optional on-disk cache (only used with --cache-dir, i.e. prediction runs): if ranking
-    # crashes, a rerun skips the slow GPU encoding. Delete the folder after changing the model.
-    cache = None
-    if getattr(args, "cache_dir", None):
-        cache = args.cache_dir / (re.sub(r"[^A-Za-z0-9]+", "_", label) + ".pt")
-        if cache.exists():
-            print(f"Loaded cached embeddings: {cache.name}", flush=True)
-            return torch.load(cache)
+def encode(model, tokenizer, tokens, args, device, label, cache=None):
+    """`cache`: a .pt path. If it exists it is loaded instead of encoding; keys must change
+    whenever the model changes (callers build them from the model's name/path)."""
+    if cache is not None and cache.exists():
+        log(f"Loaded cached embeddings: {cache.name}")
+        return torch.load(cache)
     model.eval()
     batches = []
     for start in range(0, len(tokens), args.encode_batch):
         if start == 0 or start % (args.encode_batch * 200) == 0:
-            print(f"Encoding {label}: {start}/{len(tokens)}", flush=True)
+            log(f"Encoding {label}: {start}/{len(tokens)}")
         batches.append(embed(model, tokenizer, tokens[start:start + args.encode_batch], device).cpu())
     result = torch.cat(batches)
     if cache is not None:
@@ -167,25 +129,57 @@ def encode(model, tokenizer, tokens, args, device, label):
     return result
 
 
-def mine_negatives(lexical, text, gold, count=8):
+def load_model(source, load_options, device, args):
+    local = Path(str(source)).exists()
+    options = {"local_files_only": True} if local else dict(load_options)
+    model = AutoModel.from_pretrained(source, use_safetensors=True, **options).to(device)
+    if args.grad_checkpointing:
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    return model
+
+
+@torch.inference_mode()
+def dense_scores(queries, docs_on_device, device):
+    return (queries.to(device) @ docs_on_device.T).float().cpu().numpy()
+
+
+@torch.inference_mode()
+def dense_recall(queries, docs, gold, device):
+    docs = docs.to(device)
+    hits = 0
+    for start in range(0, len(queries), 512):
+        best = (queries[start:start + 512].to(device) @ docs.T).topk(10, dim=1).indices.cpu().numpy()
+        hits += int((best == gold[start:start + 512, None]).any(axis=1).sum())
+    return hits / max(len(queries), 1)
+
+
+@torch.inference_mode()
+def mine_model_negatives(queries, docs, gold, device, skip=2, depth=30):
+    """Hard negatives from the encoder's own ranking. The first `skip` non-gold products are
+    left out because near-identical listings (colour/size variants) are often there."""
+    docs = docs.to(device)
     result = []
-    for start in range(0, len(text), 32):
-        block = lexical.word_scores(text[start:start + 32])
-        for scores, correct in zip(block, gold[start:start + 32]):
-            scores[correct] = -np.inf
-            result.append(top(scores, min(count, len(scores) - 1)))
+    for start in range(0, len(queries), 512):
+        scores = queries[start:start + 512].to(device) @ docs.T
+        rows = torch.arange(len(scores), device=device)
+        scores[rows, torch.as_tensor(gold[start:start + 512], device=device)] = -torch.inf
+        result.extend(scores.topk(depth, dim=1).indices[:, skip:].cpu().numpy())
     return result
 
 
+# ----------------------------------------------------------------------------- training
 def train_epoch(model, tokenizer, query_tokens, product_tokens, gold, negatives,
                 optimizer, args, device, rng, epoch, scheduler=None):
     model.train()
     order = rng.permutation(len(gold))
     total_loss = 0.0
+    k = args.hard_negatives
     for step, start in enumerate(range(0, len(order), args.train_batch), 1):
         rows = order[start:start + args.train_batch]
         positives = gold[rows]
-        hard = [rng.choice(negatives[row]) for row in rows]
+        hard = np.concatenate([
+            rng.choice(negatives[row], size=k, replace=len(negatives[row]) < k) for row in rows
+        ])
         # Each product has one column. A repeated positive maps to the same target.
         candidates = np.unique(np.r_[positives, hard])
         targets = torch.as_tensor(np.searchsorted(candidates, positives), device=device)
@@ -200,73 +194,43 @@ def train_epoch(model, tokenizer, query_tokens, product_tokens, gold, negatives,
             scheduler.step()
         total_loss += float(loss.detach())
         if step % 100 == 0 or start + len(rows) == len(order):
-            print(f"Epoch {epoch}, {start + len(rows)}/{len(order)}, loss={total_loss / step:.4f}",
-                  flush=True)
+            log(f"Epoch {epoch}, {start + len(rows)}/{len(order)}, loss={total_loss / step:.4f}")
 
 
 def make_scheduler(optimizer, rows, args, epochs):
-    steps = epochs * ((rows + args.train_batch - 1) // args.train_batch)
+    steps = max(1, epochs * ((rows + args.train_batch - 1) // args.train_batch))
     return get_linear_schedule_with_warmup(optimizer, int(0.06 * steps), steps)
 
 
-def fuse(rankings, weights, size):
-    score = np.zeros(size, dtype=np.float32)
-    for order, weight in zip(rankings, weights):
-        score[order] += weight / (60 + np.arange(1, len(order) + 1))
-    return top(score, 10)
+def build_negatives(lexical, texts, gold, model, tokenizer, tokens, product_tokens, args, device,
+                    cache_tag):
+    negatives = mine_negatives(lexical, texts, gold)
+    if args.negatives == "model":
+        cache = (args.cache_dir / f"mine_{cache_tag}") if args.cache_dir else None
+        q = encode(model, tokenizer, tokens, args, device, "mining queries",
+                   cache / "queries.pt" if cache else None)
+        d = encode(model, tokenizer, product_tokens, args, device, "mining catalog",
+                   cache / "catalog.pt" if cache else None)
+        mined = mine_model_negatives(q, d, gold, device, args.mine_skip, args.mine_depth)
+        negatives = [np.unique(np.r_[a, b]) for a, b in zip(negatives, mined)]
+        log(f"Hard negatives: BM25 top-8 + model ranks {args.mine_skip}-{args.mine_depth} "
+            f"({np.mean([len(n) for n in negatives]):.1f} per query)")
+    return negatives
 
 
-def rank_queries(lexical, texts, base_queries, base_docs, tuned_queries, tuned_docs, device,
-                 checkpoint=None, chunk=2000):
-    """Rank queries with every method. With `checkpoint` (a folder), results are saved every
-    `chunk` queries and finished chunks are reused, so an interrupted run resumes where it stopped."""
-    results = {name: [] for name in METHODS}
-    base_docs = base_docs.to(device)
-    tuned_docs = tuned_docs.to(device)
-    pool = min(100, len(base_docs))
-    began = time.time()
-    if checkpoint is not None:
-        checkpoint.mkdir(parents=True, exist_ok=True)
-    for c_start in range(0, len(texts), chunk):
-        c_stop = min(c_start + chunk, len(texts))
-        saved = checkpoint / f"chunk_{c_start:06d}_{c_stop:06d}.npz" if checkpoint else None
-        if saved is not None and saved.exists():
-            part = np.load(saved)
-            for name in METHODS:
-                results[name].extend(part[name])
-            print(f"Ranking {c_stop}/{len(texts)}: loaded saved chunk", flush=True)
-            continue
-        part = {name: [] for name in METHODS}
-        for start in range(c_start, c_stop, 32):
-            stop = min(start + 32, c_stop)
-            block = texts[start:stop]
-            scores = (
-                lexical.word_scores(block),
-                lexical.char_scores(block),
-                (base_queries[start:stop].to(device) @ base_docs.T).cpu().numpy(),
-                (tuned_queries[start:stop].to(device) @ tuned_docs.T).cpu().numpy(),
-            )
-            for row in zip(*scores):
-                rankings = [top(channel, pool) for channel in row]
-                for name, order in zip(METHODS[:4], rankings):
-                    part[name].append(order[:10])
-                part["hybrid"].append(fuse(rankings, (1.0, 0.5, 0.5, 1.5), len(base_docs)))
-        if saved is not None:
-            np.savez(saved, **{name: np.stack(rows) for name, rows in part.items()})
-        for name in METHODS:
-            results[name].extend(part[name])
-        if len(texts) > 5000:
-            peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024 / 1024
-            print(f"Ranking {c_stop}/{len(texts)} ({time.time() - began:.0f}s, peak RAM {peak:.1f} GB)",
-                  flush=True)
-    return {name: np.stack(rows) for name, rows in results.items()}
+def train_epochs(model, tokenizer, tokens, product_tokens, gold, negatives, epochs, args, device,
+                 rng, on_epoch_end=None):
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
+    scheduler = make_scheduler(optimizer, len(gold), args, epochs)
+    for epoch in range(1, epochs + 1):
+        train_epoch(model, tokenizer, tokens, product_tokens, gold, negatives,
+                    optimizer, args, device, rng, epoch, scheduler)
+        if on_epoch_end is not None:
+            on_epoch_end(epoch)
+    del optimizer
 
 
-def recall_at_10(predictions, gold):
-    return {name: float(np.any(values == gold[:, None], axis=1).mean())
-            for name, values in predictions.items()}
-
-
+# ----------------------------------------------------------------------------- outputs
 def save_csv(path, rows, rankings, item_ids):
     temporary = path.with_suffix(".tmp")
     with temporary.open("w", encoding="utf-8", newline="") as handle:
@@ -275,6 +239,7 @@ def save_csv(path, rows, rankings, item_ids):
         for row, ranking in zip(rows, rankings, strict=True):
             writer.writerow([row["query_id"], *(item_ids[i] for i in ranking)])
     temporary.replace(path)
+    log(f"Saved {path}")
 
 
 def split_training(train, rng):
@@ -292,16 +257,27 @@ def split_training(train, rng):
     )
 
 
+def method_predictions(pools, z, names, weights):
+    valid = pools >= 0
+    preds = {name: top_items(pools, np.where(valid, z[..., i].astype(np.float32), -np.inf))
+             for i, name in enumerate(names) if name in CHANNELS}
+    preds["rrf"] = top_items(pools, rrf_scores(pools, z, names, RRF_WEIGHTS))
+    preds["fused"] = top_items(pools, weighted_scores(pools, z, names, weights))
+    return preds
+
+
+# ----------------------------------------------------------------------------- main flow
 def run(args):
     rng = np.random.default_rng(SEED)
     random.seed(SEED)
     torch.manual_seed(SEED)
     torch.set_num_threads(args.threads)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Device: {device}", flush=True)
-    for path in ("/", str(args.output.resolve().parent)):
-        total, used, free = shutil.disk_usage(path)
-        print(f"Disk {path}: {free / 1e9:.1f} GB free of {total / 1e9:.1f} GB", flush=True)
+    log(f"Device: {device}")
+    args.output.mkdir(parents=True, exist_ok=True)
+    for path in ("/", str(args.output.resolve())):
+        total, _, free = shutil.disk_usage(path)
+        log(f"Disk {path}: {free / 1e9:.1f} GB free of {total / 1e9:.1f} GB")
     catalog, train, test = [
         json.loads((args.data / filename).read_text(encoding="utf-8"))
         for filename in ("catalog.json", "train_gold.json", "test_queries.json")
@@ -321,142 +297,255 @@ def run(args):
     fit, tune, hold = split_training(train, rng)
     if args.quick:
         fit, tune, hold, test = fit[:64], tune[:32], hold[:32], test[:20]
-        # Keep gold products for the smoke queries plus a small catalog sample.
         required = {row["item_id"] for row in fit + tune + hold}
         catalog = [row for i, row in enumerate(catalog) if i < 128 or row["item_id"] in required]
         item_ids = [row["item_id"] for row in catalog]
         lookup = {item_id: i for i, item_id in enumerate(item_ids)}
+    labelled = fit + tune + hold
 
     fields = [metadata(row) for row in catalog]
-    print("Building BM25 and character TF-IDF indices...", flush=True)
+    item_texts = [" ".join(parts) for parts in fields]
+    log("Building BM25 and character TF-IDF indices...")
     lexical = LexicalIndex(fields, args.bm25_k1, args.bm25_b)
-    groups = [fit, tune, hold, test] if not args.validate_only else [fit, tune, hold]
-    review_groups = [[reviews(row) for row in rows] for rows in groups]
-    texts = [[" ".join(group) for group in group_list] for group_list in review_groups]
-    gold_fit, gold_tune, gold_hold = [
+    splits = [fit, tune, hold, test]
+    review_groups = [[reviews(row) for row in rows] for rows in splits]
+    texts = [[" ".join(group) for group in groups] for groups in review_groups]
+    gold_fit, gold_tune, gold_hold, gold_all = [
         np.asarray([lookup[row["item_id"]] for row in rows], dtype=np.int64)
-        for rows in (fit, tune, hold)
+        for rows in (fit, tune, hold, labelled)
     ]
-    negatives = mine_negatives(lexical, texts[0], gold_fit)
+    names = [c for c in CHANNELS if c != "category" or args.category]
 
-    print(f"Loading {args.model}...", flush=True)
+    category = None
+    if args.category:
+        log("Training category classifiers on the fit split...")
+        category = CategoryModel().fit(texts[0], [r["category_path"] for r in fit], item_texts,
+                                       {lookup[r["item_id"]]: r["category_path"] for r in fit})
+        guess = category.query_probs(texts[1]).argmax(axis=1)
+        truth = [category.classes.index(r["category_path"]) if r["category_path"] in category.classes
+                 else -1 for r in tune]
+        log(f"Category accuracy on tune: {np.mean(guess == np.asarray(truth)):.4f}")
+
+    log(f"Loading {args.model}...")
     load_options = {"local_files_only": args.local_files_only, "trust_remote_code": False}
     cfg = preset(args.model)
     if cfg["revision"]:
         load_options["revision"] = cfg["revision"]
     tokenizer = AutoTokenizer.from_pretrained(args.model, **load_options)
-    model = AutoModel.from_pretrained(args.model, use_safetensors=True, **load_options).to(device)
     product_tokens = tokenize_products(tokenizer, fields, args.product_length, cfg["passage_prefix"])
-    query_tokens = [
-        tokenize_reviews(tokenizer, group, args.query_length, cfg["query_prefix"])
-        for group in review_groups
-    ]
-    base_docs = encode(model, tokenizer, product_tokens, args, device, "pretrained catalog")
-    base_queries = [
-        encode(model, tokenizer, tokens, args, device, f"pretrained {label}")
-        for label, tokens in zip(("tune", "holdout", "test"), query_tokens[1:])
-    ]
-    args.output.mkdir(parents=True, exist_ok=True)
+    query_tokens = [tokenize_reviews(tokenizer, groups, args.query_length, cfg["query_prefix"])
+                    for groups in review_groups]
+    all_tokens = query_tokens[0] + query_tokens[1] + query_tokens[2]
+
+    def pre_cache(label):  # pretrained embeddings: shareable between runs of the same base model
+        if args.cache_dir is None or args.quick:
+            return None
+        suffix = "" if args.model == BASE_MODEL else "_" + slug(args.model)
+        return args.cache_dir / f"pretrained_{label}{suffix}.pt"
+
+    model = load_model(args.model, load_options, device, args)
+    base_docs = encode(model, tokenizer, product_tokens, args, device, "pretrained catalog",
+                       pre_cache("catalog"))
+    base_q = [encode(model, tokenizer, tokens, args, device, f"pretrained {label}", pre_cache(label))
+              for label, tokens in zip(("tune", "holdout", "test"), query_tokens[1:])]
+    del model
+
+    def channel_fn(split_texts, b_queries, t_queries, b_docs, t_docs, cat_model, neighbor=None):
+        b_docs, t_docs = b_docs.to(device), t_docs.to(device)
+
+        def scores(start, stop):
+            block = split_texts[start:stop]
+            out = {"bm25": lexical.word_scores(block), "character": lexical.char_scores(block),
+                   "pretrained": dense_scores(b_queries[start:stop], b_docs, device),
+                   "finetuned": dense_scores(t_queries[start:stop], t_docs, device)}
+            if cat_model is not None:
+                out["category"] = cat_model.scores(block)
+            if neighbor is not None:
+                out["neighbor"] = neighbor(t_queries[start:stop])
+            return out
+        return scores
+
+    # ------------------------------------------------------------- phase 1: fit split
+    val_source = args.init_model or args.model
+    trains_val = not (args.predict_from or args.fixed_epochs) and args.epochs > 0
+    log(f"Validation model: {val_source} ({'train ' + str(args.epochs) + ' epoch(s)' if trains_val else 'no training'})")
+    model = load_model(val_source, load_options, device, args)
     checkpoint = args.output / "finetuned_model"
-    holdout = None
-    if args.fixed_epochs or args.predict_from:
-        # Resume shortcut: reuse the epoch count and method chosen by an earlier tuning run
-        # (read them from that run's log: "Holdout Recall@10 ... selected=...").
-        best_epoch, selected, epoch_results = args.fixed_epochs, args.fixed_method, []
-        print(f"Skipping tuning: epochs={best_epoch}, method={selected}", flush=True)
-    else:
-        optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
-        scheduler = make_scheduler(optimizer, len(gold_fit), args, args.epochs)
-        epoch_results = []
-        best_score = -1.0
-        for epoch in range(1, args.epochs + 1):
-            train_epoch(model, tokenizer, query_tokens[0], product_tokens, gold_fit, negatives,
-                        optimizer, args, device, rng, epoch, scheduler)
-            tuned_docs = encode(model, tokenizer, product_tokens, args, device, f"catalog epoch {epoch}")
-            tuned_tune = encode(model, tokenizer, query_tokens[1], args, device, f"tune epoch {epoch}")
-            tuning = recall_at_10(rank_queries(
-                lexical, texts[1], base_queries[0], base_docs, tuned_tune, tuned_docs, device
-            ), gold_tune)
-            epoch_results.append(tuning)
-            # Pick an epoch using the finetuned branch even if BM25 wins overall.
-            score = tuning["finetuned"]
-            print(f"Epoch {epoch} tune Recall@10: {tuning}", flush=True)
-            if score > best_score:
-                best_score, best_epoch = score, epoch
-                best_docs = tuned_docs
+    best_epoch, epoch_scores = args.fixed_epochs, []
+    if trains_val:
+        negatives = build_negatives(lexical, texts[0], gold_fit, model, tokenizer, query_tokens[0],
+                                    product_tokens, args, device, f"fit_{slug(val_source)}")
+        state = {"best": -1.0}
+
+        def evaluate(epoch):
+            docs = encode(model, tokenizer, product_tokens, args, device, f"catalog epoch {epoch}")
+            queries = encode(model, tokenizer, query_tokens[1], args, device, f"tune epoch {epoch}")
+            score = dense_recall(queries, docs, gold_tune, device)
+            epoch_scores.append({"epoch": epoch, "finetuned_tune_recall_at_10": score})
+            log(f"Epoch {epoch} tune Recall@10 (finetuned): {score:.4f}")
+            if score > state["best"]:
+                state["best"], state["epoch"] = score, epoch
                 model.save_pretrained(checkpoint, safe_serialization=True)
                 tokenizer.save_pretrained(checkpoint)
 
-        selected = max(METHODS, key=epoch_results[best_epoch - 1].get)
-        del optimizer, model
-        model = AutoModel.from_pretrained(checkpoint, local_files_only=True, use_safetensors=True).to(device)
-        tuned_hold = encode(model, tokenizer, query_tokens[2], args, device, "finetuned holdout")
-        holdout = recall_at_10(rank_queries(
-            lexical, texts[2], base_queries[1], base_docs, tuned_hold, best_docs, device
-        ), gold_hold)
-        print(f"Holdout Recall@10: {holdout}; selected={selected}", flush=True)
-    if not args.validate_only and args.full_train and not args.quick and not args.predict_from:
-        # Settings (epoch count, method) are fixed by the tune split; now refit from the base
-        # model on every labelled query. ~46% of test answers appear to be train products, so
-        # products held out above would otherwise never get trained embeddings.
-        print(f"Refitting on all {len(train)} training queries for {best_epoch} epoch(s)...", flush=True)
+        if args.init_model:  # epoch 0 = the starting model: round 2 must beat it to be kept
+            evaluate(0)
+        train_epochs(model, tokenizer, query_tokens[0], product_tokens, gold_fit, negatives,
+                     args.epochs, args, device, rng, evaluate)
+        best_epoch = state["epoch"]
         del model
-        torch.manual_seed(SEED)
-        model = AutoModel.from_pretrained(args.model, use_safetensors=True, **load_options).to(device)
-        all_rows = fit + tune + hold
-        all_tokens = query_tokens[0] + query_tokens[1] + query_tokens[2]
-        gold_all = np.asarray([lookup[row["item_id"]] for row in all_rows], dtype=np.int64)
-        all_negatives = mine_negatives(lexical, texts[0] + texts[1] + texts[2], gold_all)
-        optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
-        scheduler = make_scheduler(optimizer, len(gold_all), args, best_epoch)
-        for epoch in range(1, best_epoch + 1):
-            train_epoch(model, tokenizer, all_tokens, product_tokens, gold_all, all_negatives,
-                        optimizer, args, device, rng, epoch, scheduler)
-            model.save_pretrained(args.output / "full_model", safe_serialization=True)
-        del optimizer
-        best_docs = encode(model, tokenizer, product_tokens, args, device, "full-train catalog")
-        model.save_pretrained(args.output / "full_model", safe_serialization=True)
-        tokenizer.save_pretrained(args.output / "full_model")
-    if args.predict_from:  # prediction only, from an already trained (e.g. full-train) model
-        del model
-        model = AutoModel.from_pretrained(args.predict_from, local_files_only=True,
-                                          use_safetensors=True).to(device)
-        best_docs = encode(model, tokenizer, product_tokens, args, device, "loaded-model catalog")
-    if not args.validate_only:
-        tuned_test = encode(model, tokenizer, query_tokens[3], args, device, "finetuned test")
-        predictions = rank_queries(
-            lexical, texts[3], base_queries[2], base_docs, tuned_test, best_docs, device,
-            checkpoint=(args.cache_dir / "rank_test") if args.cache_dir else None,
-        )
-        for name, rankings in predictions.items():
-            filename = (
-                f"SMOKE_{name}.csv" if args.quick else
-                f"{args.student_id}_final.csv" if name == selected else f"ablation_{name}.csv"
-            )
-            save_csv(args.output / filename, test, rankings, item_ids)
-            print(f"Saved {args.output / filename}", flush=True)
+        model = load_model(checkpoint, load_options, device, args)
+    trained_val = trains_val or bool(args.init_model)
+    val_docs = encode(model, tokenizer, product_tokens, args, device, "validation catalog")
+    val_q = [encode(model, tokenizer, query_tokens[i], args, device, f"validation {label}")
+             for i, label in ((1, "tune"), (2, "holdout"))]
+
+    log("Scoring tune and holdout queries with every channel...")
+    pools_tune, z_tune = build_pools(channel_fn(texts[1], base_q[0], val_q[0], base_docs, val_docs,
+                                                category), len(tune), names, log=log)
+    pools_hold, z_hold = build_pools(channel_fn(texts[2], base_q[1], val_q[1], base_docs, val_docs,
+                                                category), len(hold), names, log=log)
+    start_weights = {"bm25": 1.0, "character": 0.5, "pretrained": 0.5, "finetuned": 1.5, "category": 0.5}
+    start_weights = {n: w for n, w in start_weights.items() if n in names}
+    if trained_val:
+        log("Tuning fusion weights on the tune split...")
+        weights, _ = tune_weights(pools_tune, z_tune, names, gold_tune, start_weights, log=log)
+    else:
+        log("Validation model is untrained: keeping default fusion weights.")
+        weights = start_weights
+    tune_scores = {m: recall_at_10(p, gold_tune)
+                   for m, p in method_predictions(pools_tune, z_tune, names, weights).items()}
+    hold_scores = {m: recall_at_10(p, gold_hold)
+                   for m, p in method_predictions(pools_hold, z_hold, names, weights).items()}
+    selected = args.method if args.method != "auto" else max(tune_scores, key=tune_scores.get)
+    log("Tune Recall@10:    " + json.dumps({k: round(v, 4) for k, v in tune_scores.items()}))
+    log("Holdout Recall@10: " + json.dumps({k: round(v, 4) for k, v in hold_scores.items()}))
+    log(f"Selected method: {selected}; fusion weights: {weights}; best epoch: {best_epoch}")
+    del pools_tune, z_tune, pools_hold, z_hold, val_docs, val_q
+
     metrics = {
-        "model": args.model, "revision": load_options.get("revision"),
-        "seed": SEED, "quick": args.quick,
-        "best_epoch": best_epoch, "selected_method": selected,
-        "full_train": bool(args.full_train and not args.quick and not args.validate_only),
-        "bm25_k1": args.bm25_k1, "bm25_b": args.bm25_b, "train_batch": args.train_batch,
-        "fit_rows": len(fit), "tune_rows": len(tune), "holdout_rows": len(hold),
-        "tuning_recall_at_10_by_epoch": epoch_results, "holdout_recall_at_10": holdout,
+        "model": args.model, "init_model": str(args.init_model), "init_full_model": str(args.init_full_model),
+        "negatives": args.negatives, "hard_negatives": args.hard_negatives, "epochs": args.epochs,
+        "learning_rate": args.learning_rate, "train_batch": args.train_batch,
+        "bm25_k1": args.bm25_k1, "bm25_b": args.bm25_b, "category": args.category,
+        "best_epoch": best_epoch, "epoch_scores": epoch_scores, "selected_method": selected,
+        "fusion_weights": weights, "tune_recall_at_10": tune_scores, "holdout_recall_at_10": hold_scores,
+        "fit_rows": len(fit), "tune_rows": len(tune), "holdout_rows": len(hold), "quick": args.quick,
     }
     (args.output / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+    if args.validate_only:
+        return
+
+    # ------------------------------------------------------------- phase 2: all labelled data
+    if args.predict_from:
+        final_source = args.predict_from
+        del model
+        model = load_model(final_source, load_options, device, args)
+    elif args.full_train and not args.quick and best_epoch == 0:
+        # Round 2 never beat its starting model on tune: keep the starting models as they are.
+        final_source = args.init_full_model or val_source
+        log(f"Round 2 did not beat the starting model on tune: predicting with {final_source}.")
+        del model
+        model = load_model(final_source, load_options, device, args)
+    elif args.full_train and not args.quick:
+        init_full = args.init_full_model or args.model
+        del model
+        model = load_model(init_full, load_options, device, args)
+        log(f"Refitting on all {len(labelled)} training queries for {best_epoch} epoch(s) "
+            f"from {init_full}...")
+        negatives = build_negatives(lexical, texts[0] + texts[1] + texts[2], gold_all, model,
+                                    tokenizer, all_tokens, product_tokens, args, device,
+                                    f"all_{slug(init_full)}")
+        full_dir = args.output / "full_model"
+
+        def save_full(epoch):
+            model.save_pretrained(full_dir, safe_serialization=True)
+            tokenizer.save_pretrained(full_dir)
+
+        train_epochs(model, tokenizer, all_tokens, product_tokens, gold_all, negatives,
+                     best_epoch, args, device, rng, save_full)
+        final_source = full_dir
+    else:
+        final_source = checkpoint if trains_val else val_source
+    final_tag = slug(final_source)
+    final_cache = args.output / "cache"
+
+    if args.category:
+        log("Training category classifiers on all labelled queries...")
+        category = CategoryModel().fit(texts[0] + texts[1] + texts[2],
+                                       [r["category_path"] for r in labelled], item_texts,
+                                       {lookup[r["item_id"]]: r["category_path"] for r in labelled})
+    final_docs = encode(model, tokenizer, product_tokens, args, device, "final catalog",
+                        final_cache / f"{final_tag}_catalog.pt")
+    test_q = encode(model, tokenizer, query_tokens[3], args, device, "final test",
+                    final_cache / f"{final_tag}_test.pt")
+    train_q = encode(model, tokenizer, all_tokens, args, device, "final train queries",
+                     final_cache / f"{final_tag}_train.pt").to(device)
+    train_items = gold_all
+    n_products = len(item_ids)
+
+    @torch.inference_mode()
+    def neighbor(queries):
+        """Similarity to the training review group of each training product (others: NaN)."""
+        sims = (queries.to(device) @ train_q.T).float().cpu().numpy()
+        out = np.full((len(sims), n_products), np.nan, dtype=np.float32)
+        out[:, train_items] = sims
+        return out
+
+    names_test = names + ["neighbor"]
+    log("Scoring test queries...")
+    pools, z = build_pools(channel_fn(texts[3], base_q[2], test_q, base_docs, final_docs, category,
+                                      neighbor),
+                           len(test), names_test, checkpoint=args.output / f"pools_test_{final_tag}",
+                           log=log)
+    preds = method_predictions(pools, z, names_test, weights)
+    for name, rankings in preds.items():
+        filename = (f"SMOKE_{name}.csv" if args.quick else
+                    f"{args.student_id}_final.csv" if name == selected else f"ablation_{name}.csv")
+        save_csv(args.output / filename, test, rankings, item_ids)
+
+    # Kaggle-only variants (cannot be validated locally: tune/holdout gold are never train products)
+    if not args.quick:
+        base = (weighted_scores(pools, z, names_test, weights) if selected != "rrf"
+                else rrf_scores(pools, z, names_test, RRF_WEIGHTS))
+        variants = {"variant_dualsoftmax": dual_softmax(pools, base, n_products)}
+        for w in args.neighbor_weights:
+            with_neighbor = weighted_scores(pools, z, names_test, dict(weights, neighbor=w))
+            variants[f"variant_neighbor_w{w:g}"] = with_neighbor
+            share = np.isin(top_items(pools, with_neighbor)[:, 0], train_items).mean()
+            log(f"Neighbor weight {w:g}: {share:.1%} of top-1 picks are training products")
+        variants[f"variant_neighbor_w{args.neighbor_weights[0]:g}_dualsoftmax"] = dual_softmax(
+            pools, weighted_scores(pools, z, names_test, dict(weights, neighbor=args.neighbor_weights[0])),
+            n_products)
+        share = np.isin(top_items(pools, base)[:, 0], train_items).mean()
+        log(f"Main method: {share:.1%} of top-1 picks are training products")
+        for name, scores in variants.items():
+            save_csv(args.output / f"{name}.csv", test, top_items(pools, scores), item_ids)
+    metrics.update({"final_model": str(final_source), "neighbor_weights": args.neighbor_weights})
+    (args.output / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+    log("Done.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, default=Path("data"))
-    parser.add_argument("--output", type=Path, default=Path("outputs_e5"))
+    parser.add_argument("--output", type=Path, default=Path("outputs_v2"))
     parser.add_argument("--student-id")
     parser.add_argument("--model", default=BASE_MODEL)
     parser.add_argument("--local-files-only", action="store_true")
     parser.add_argument("--epochs", type=int, default=3)
     parser.add_argument("--train-batch", type=int, default=64,
                         help="Queries per step. Larger = more in-batch negatives. Lower it on OOM.")
+    parser.add_argument("--hard-negatives", type=int, default=2, help="Hard negatives per query.")
+    parser.add_argument("--negatives", choices=("bm25", "model"), default="bm25",
+                        help="model = add hard negatives mined by the starting encoder (round 2).")
+    parser.add_argument("--mine-skip", type=int, default=2)
+    parser.add_argument("--mine-depth", type=int, default=30)
+    parser.add_argument("--init-model", type=Path, default=None,
+                        help="Start the fit-split training from this model (e.g. outputs_e5/finetuned_model).")
+    parser.add_argument("--init-full-model", type=Path, default=None,
+                        help="Start the all-data training from this model (e.g. outputs_e5/full_model).")
+    parser.add_argument("--grad-checkpointing", action="store_true", help="Less GPU memory, ~30%% slower.")
     parser.add_argument("--encode-batch", type=int, default=32)
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--query-length", type=int, default=320)
@@ -464,29 +553,33 @@ def main():
     parser.add_argument("--learning-rate", type=float, default=2e-5)
     parser.add_argument("--bm25-k1", type=float, default=8.0)
     parser.add_argument("--bm25-b", type=float, default=1.0)
-    parser.add_argument("--no-full-train", dest="full_train", action="store_false",
-                        help="Skip the final refit on all training queries.")
+    parser.add_argument("--no-category", dest="category", action="store_false")
+    parser.add_argument("--neighbor-weights", type=float, nargs="+", default=[0.3, 1.0],
+                        help="Weights for the Kaggle-only train-review neighbour variants.")
+    parser.add_argument("--method", choices=("auto",) + METHODS, default="auto",
+                        help="Method written to <id>_final.csv (auto = best on the tune split).")
+    parser.add_argument("--no-full-train", dest="full_train", action="store_false")
     parser.add_argument("--fixed-epochs", type=int, default=0,
-                        help="Skip tuning and refit on all data for this many epochs (resume shortcut).")
+                        help="Skip fit-split training; refit on all data for this many epochs.")
     parser.add_argument("--predict-from", type=Path, default=None,
-                        help="Skip all training; load this saved model (e.g. outputs_e5/full_model) and predict.")
+                        help="Skip all training and predict with this saved model.")
     parser.add_argument("--cache-dir", type=Path, default=None,
-                        help="Cache embeddings here (use with --predict-from; delete if the model changes).")
-    parser.add_argument("--fixed-method", choices=METHODS, default="hybrid",
-                        help="Method whose CSV becomes <id>_final.csv when --fixed-epochs is used.")
+                        help="Share pretrained/mining embeddings between runs (e.g. outputs_e5/cache).")
     parser.add_argument("--quick", action="store_true", help="Small smoke test; never submit its CSVs.")
     parser.add_argument("--validate-only", action="store_true")
     args = parser.parse_args()
     if not (args.student_id or args.quick or args.validate_only):
         parser.error("--student-id is required when generating a submission.")
-    if min(args.epochs, args.train_batch, args.encode_batch, args.threads) < 1:
-        parser.error("Epochs, batch sizes, and threads must be positive.")
+    if min(args.train_batch, args.encode_batch, args.threads, args.hard_negatives) < 1 or args.epochs < 0:
+        parser.error("Batch sizes, threads and hard negatives must be positive; epochs >= 0.")
     if not (32 <= args.query_length <= 512 and 16 <= args.product_length <= 512):
-        parser.error("Use 32–512 review tokens and 16–512 product tokens.")
+        parser.error("Use 32-512 review tokens and 16-512 product tokens.")
     if args.fixed_epochs and (not args.full_train or args.quick or args.validate_only):
-        parser.error("--fixed-epochs needs the full-train refit (no --no-full-train/--quick/--validate-only).")
+        parser.error("--fixed-epochs needs the full-train refit.")
     if not 0 < args.learning_rate < 1:
         parser.error("--learning-rate must be between 0 and 1.")
+    if args.mine_depth <= args.mine_skip:
+        parser.error("--mine-depth must be larger than --mine-skip.")
     with threadpool_limits(limits=args.threads):
         run(args)
 

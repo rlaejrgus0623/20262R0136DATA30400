@@ -3,3 +3,9 @@ train_gold.json
 test_queries.json
 category_taxonomy.txt
 *_final.csv
+__pycache__/
+*.pyc
+outputs*/
+smoke*/
+data/
+*.log
