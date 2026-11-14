@@ -1,10 +1,61 @@
 # 리뷰로 상품 검색하기
 
-같은 상품의 리뷰 5개를 받아 카탈로그에서 상품 ID 10개를 검색한다. 코드는 `retrieval.py`(GPU: 학습·인코딩)와 `ranking.py`(CPU: BM25·카테고리·후보 풀·점수 결합)로 나뉜다. 기본 모델은 [facebook/contriever-msmarco](https://huggingface.co/facebook/contriever-msmarco)다.
+같은 상품의 리뷰 5개를 받아, 상품 5만 개의 카탈로그에서 해당 상품일 가능성이 높은 상품 ID 10개를 찾는다. 평가 지표는 Recall@10이다.
+
+**최고 점수: Kaggle public Recall@10 0.71094** (`outputs_v2/학번_final.csv`)
+
+## 결과
+
+| 버전 | 주요 내용 | Kaggle public R@10 |
+|---|---|---|
+| v0 (`0659c19`) | e5-small-v2 파인튜닝, BM25 기본값, 배치 8, RRF | 0.62 |
+| v1 (`kaggle-0.6645` 브랜치) | contriever-msmarco, BM25 튜닝, 배치 64, train 전체 재학습 | 0.6645 |
+| **v2 (`kaggle-0.7109` 브랜치, `main`)** | **모델이 뽑은 hard negative로 2라운드 학습, tune에서 찾은 가중치로 점수 결합, 카테고리 채널** | **0.71094** |
+
+v1 holdout Recall@10 (방식별): BM25 0.475 · 문자 TF-IDF 0.341 · 사전학습 0.411 · 파인튜닝 0.578 · RRF 0.6245
+
+## 최고 점수 재현
+
+데이터 파일(`catalog.json`, `train_gold.json`, `test_queries.json`)을 `data/`에 넣고 실행한다.
+
+```bash
+pip install -r requirements.txt
+bash run_all.sh 학번
+```
+
+- 1단계(L4 GPU 기준 약 3시간): BM25 hard negative로 파인튜닝한다. 결과로 `outputs_e5/finetuned_model`(fit 구간만 학습)과 `outputs_e5/full_model`(train 전체 학습)이 생긴다.
+- 2단계(약 1~3시간): 두 모델에서 시작해 2라운드 학습을 하고 점수를 결합한다. 결과로 `outputs_v2/학번_final.csv`가 생긴다.
+- 1단계 모델이 이미 있으면 1단계는 건너뛴다. GPU 연산의 비결정성 때문에 점수가 조금 다를 수 있다.
+
+## 방법
+
+```
+리뷰 5개 ─┬─ BM25 (제목×3, 판매처×2, 특징, 설명 / k1=8, b=1.0)
+          ├─ 문자 3~5-gram TF-IDF (제목, 판매처)
+          ├─ 사전학습 Contriever
+          ├─ 파인튜닝 Contriever (2라운드)
+          └─ 카테고리 일치도 log(P(카테고리|리뷰) · P(카테고리|상품))
+                    ↓ 채널별 상위 100개를 합친 후보 풀, 쿼리별 z-score
+             가중합 (가중치는 tune 구간에서 Recall@10 기준 탐색)  →  상위 10개
+```
+
+1. **데이터 분할**: train을 상품 ID 기준으로 fit 80%, tune 10%, holdout 10%로 나눈다. tune은 epoch와 결합 가중치를 고르는 데 쓰고, holdout은 성능 확인에만 쓴다.
+2. **1라운드 학습**: 리뷰(최대 320토큰, 리뷰별로 토큰 예산을 나눔)와 정답 상품(최대 192토큰)을 양성 쌍으로 쓴다. 배치 내 다른 상품과 BM25 상위 오답을 음성으로 둔 contrastive loss(온도 0.02)로 인코더 전체를 학습한다. 배치는 64다.
+3. **2라운드 학습**: 1라운드 모델이 직접 매긴 순위에서 3~30위 오답을 BM25 오답과 합쳐 쿼리당 2개씩 사용한다. 1~2위는 색상·크기만 다른 같은 상품일 수 있어 뺀다. 학습률은 1e-5다. tune 점수가 시작 모델(epoch 0)보다 오를 때만 채택한다.
+4. **train 전체 재학습**: 고른 epoch 수만큼 train 20,000개 전체로 다시 학습해 test 예측에 쓴다. test 정답의 상당수(추정 약 46%)가 train 상품이라서, 학습에서 빠지는 상품이 없게 하려는 것이다.
+5. **점수 결합**: 채널 점수를 쿼리마다 카탈로그 전체 기준 z-score로 바꾼다. tune 구간에서 좌표 상승법으로 가중치를 찾고, 같은 실행 안에서 v1 방식(RRF)과 비교해 tune 점수가 더 높은 방식을 최종으로 고른다.
+6. **카테고리 채널**: 리뷰 → 카테고리, 상품 메타데이터 → 카테고리 분류기(TF-IDF + 로지스틱 회귀, 500개 클래스)를 학습한다. 라벨이 있는 상품은 out-of-fold 예측을 쓴다. 실제 라벨을 그대로 쓰면 그 상품들만 확신도가 높아져 모든 쿼리에서 순위가 올라가기 때문이다.
+
+### Kaggle에서만 비교한 변형
+
+tune과 holdout의 정답은 학습에 없던 상품이라 로컬에서는 검증할 수 없어서, 별도 CSV로 만들어 Kaggle에서 비교한다.
+
+- `variant_neighbor_w*.csv`: test 리뷰와 각 train 상품의 리뷰 묶음 사이 유사도를 채널로 추가한다.
+- `variant_dualsoftmax.csv`: P(상품|쿼리)와 P(쿼리|상품)을 결합한다. 여러 test 쿼리가 같은 상품을 원하면 더 강하게 원하는 쪽에 배정하는 방식이다.
 
 ## 사전학습 모델과 Honor Code
 
-과제는 공개 사전학습 모델 사용을 허용하되 Amazon 상품 데이터로 파인튜닝된 모델은 제외한다. 학습 데이터가 가장 명확하게 공개된 모델을 기본값으로 쓴다.
+과제는 공개 사전학습 모델 사용을 허용하되 Amazon 상품 데이터로 파인튜닝된 모델은 제외한다. 그래서 학습 데이터가 가장 명확하게 공개된 모델을 기본값으로 쓴다.
 
 | 모델 | 학습 데이터 | 근거 |
 |---|---|---|
@@ -13,82 +64,24 @@
 
 검토 후 제외한 모델: nomic-embed-text(사전학습 데이터에 Amazon Reviews 포함), sentence-transformers `multi-qa-*`(Amazon QA 포함).
 
-Contriever의 main 브랜치에는 `pytorch_model.bin`만 있어, Hugging Face 변환 봇이 같은 저장소에 올린 safetensors 버전(`refs/pr/2`, 가중치 동일)을 사용한다.
-
-## 실행
-
-Python 3.10–3.12 환경에서 압축을 푼다. 아래 명령은 압축을 푼 폴더에서 실행한다. 데이터가 다른 경로에 있으면 `--data`에 그 경로를 지정한다. 필요한 파일은 `catalog.json`, `train_gold.json`, `test_queries.json`이다.
-
-```bash
-python -m pip install -r requirements.txt
-python retrieval.py --data data --quick --epochs 1 --output smoke_e5
-python retrieval.py --data data --student-id YOUR_ID
-```
-
-`YOUR_ID`를 실제 학번으로 바꾼다. `--quick`은 축소 카탈로그와 일부 쿼리로 실행 흐름을 확인하며 `SMOKE_*.csv`를 생성한다. Kaggle에는 전체 실행에서 생성된 CSV를 사용한다. `--validate-only`는 학습 및 로컬 검증까지 실행한다.
-
-CUDA를 사용할 수 있으면 자동으로 사용한다. 전체 카탈로그를 기본 모델과 각 학습 epoch의 모델로 각각 인코딩하므로 전체 실행에는 CUDA GPU를 권장한다. GPU 메모리가 부족하면 `--train-batch 4 --encode-batch 16`으로 줄일 수 있다. CPU에서도 작은 실행을 확인할 수 있다.
-
-## 학습과 평가
-
-1. 상품 ID 기준으로 train을 약 80% 학습, 10% 방식 선택, 10% 최종 검증으로 나눈다. 카탈로그 메타데이터는 전체 검색 후보로 사용한다.
-2. 사전학습 인코더(기본 Contriever)로 리뷰와 상품을 각각 인코딩한다. 리뷰는 최대 320토큰을 본문별로 나누어 사용하고 상품은 제목·판매처·특징·설명 순으로 최대 192토큰을 사용한다.
-3. 학습 구간에서 리뷰와 정답 상품을 양성 쌍으로 사용한다. 배치 내 다른 상품과 BM25 상위 오답을 함께 비교하고, softmax cross-entropy의 기울기로 **인코더 전체**를 업데이트한다.
-4. 방식 선택이 끝나면 **train 전체(20,000개)로 처음부터 다시 학습**해 테스트 예측을 만든다(`--no-full-train`으로 끌 수 있음). 테스트 정답의 상당수가 train 상품으로 보이므로, 학습에서 빠진 상품이 없도록 하기 위함이다.
-5. BM25, 문자 TF-IDF, 파인튜닝 전 인코더, 파인튜닝 후 인코더, 네 방식의 순위를 합친 RRF를 비교한다. 검증용 쿼리에서 파인튜닝 인코더의 Recall@10으로 체크포인트를 고르고, 같은 구간에서 가장 높은 Recall@10을 기록한 방식으로 최종 CSV를 만든다. 별도 holdout은 성능 확인에만 사용한다.
-
-기본 출력은 `outputs_v2/` 아래에 생성된다(v1은 `outputs_e5/`).
-
-- `학번_final.csv`는 검증으로 선택된 방식의 전체 테스트 예측이다.
-- `ablation_*.csv`는 나머지 방식의 전체 테스트 예측이다. 선택된 방식의 CSV는 `학번_final.csv`로 저장된다.
-- `metrics.json`에는 선택된 방식, epoch, 로컬 Recall@10이 기록된다.
-- `finetuned_model/`에는 선택한 epoch의 인코더와 토크나이저가 저장된다.
-
-## v2 (`improve-v2` 브랜치)
-
-| 변경 | 내용 | 검증 |
-|---|---|---|
-| 2라운드 학습 | 기존 모델(`--init-model`, `--init-full-model`)에서 시작해, **그 모델이 헷갈리는 상품**(자기 순위 3~30위)을 BM25 오답과 합쳐 hard negative로 사용. 쿼리당 hard negative 1 → 2개 | tune 점수가 시작 모델(epoch 0)보다 오를 때만 채택 |
-| 점수 가중합 결합 | 채널별 점수를 쿼리마다 z-score로 바꿔 가중합. 가중치는 tune split에서 Recall@10 기준 좌표 상승법으로 탐색 | v1의 RRF(고정 가중치)와 같은 실행 안에서 비교, 더 나은 쪽을 선택 |
-| 카테고리 채널 | 리뷰 → 카테고리, 상품 메타데이터 → 카테고리 분류기(TF-IDF + 로지스틱). 점수 = log(P_리뷰 · P_상품). 라벨 있는 상품은 out-of-fold 예측 사용 | tune/holdout |
-| Kaggle 전용 변형 | `variant_neighbor_w*.csv`: test 리뷰와 train 리뷰 묶음의 유사도 채널 추가. `variant_dualsoftmax.csv`: 여러 test 쿼리가 같은 상품을 원할 때 더 강하게 원하는 쪽에 배정 | 로컬 검증 불가(tune/holdout 정답은 train 상품이 아님) → Kaggle로 비교 |
-
-실행 (SageMaker, v1 결과물 재사용):
-
-```bash
-!OMP_NUM_THREADS=4 nice -n 10 python retrieval.py --data data --student-id 학번 \
-    --init-model outputs_e5/finetuned_model --init-full-model outputs_e5/full_model \
-    --negatives model --epochs 2 --learning-rate 1e-5 \
-    --cache-dir outputs_e5/cache --output outputs_v2 > run_v2.log 2>&1
-```
-
-- `outputs_v2/학번_final.csv`: tune에서 가장 좋은 방식(보통 `fused`)
-- `outputs_v2/ablation_*.csv`: 채널별, RRF 결과
-- `outputs_v2/variant_*.csv`: Kaggle 비교용
-- `outputs_v2/metrics.json`: epoch별 tune 점수, 방식별 tune/holdout Recall@10, 결합 가중치
-- 중단되면 `--predict-from outputs_v2/full_model --init-model outputs_e5/finetuned_model`을 붙여 같은 명령을 다시 실행한다(인코딩·순위 계산 결과를 재사용).
-
-## 결과
-
-| 버전 | 모델 | holdout R@10 (hybrid) | Kaggle public R@10 |
-|---|---|---|---|
-| 초기 버전 (`0659c19`) | e5-small-v2, BM25 기본값, 배치 8 | – | 0.62 |
-| **`kaggle-0.6645` 태그** | contriever-msmarco, BM25 튜닝, 배치 64, train 전체 재학습 | **0.6245** | **0.6645** |
-
-`kaggle-0.6645` holdout Recall@10 (방식별): BM25 0.475 · 문자 TF-IDF 0.341 · 사전학습 0.411 · 파인튜닝 0.578 · **RRF 0.6245 (선택)**
+Contriever의 main 브랜치에는 `pytorch_model.bin`만 있다. 그래서 Hugging Face 변환 봇이 같은 저장소에 올린 safetensors 버전(`refs/pr/2`, 가중치 동일)을 사용한다. 외부 LLM API는 사용하지 않았다.
 
 ## 변경 이력
 
-| 변경 | 근거 |
-|---|---|
-| BM25 `k1=1.2, b=0.75` → `k1=8.0, b=1.0` | 2,000개 검증 쿼리에서 BM25 단독 R@10 0.294 → 0.453, R@100 0.610 → 0.812 |
-| 학습 배치 8 → 64, epoch 2 → 3, warmup + linear decay | 배치 내 오답 수 증가 (contrastive 학습) |
-| 최종 모델을 train 전체로 재학습 | 학습에서 빠지던 20% 상품도 임베딩 학습 |
-| 기본 모델 e5-small-v2 → contriever-msmarco | 학습 데이터 출처가 가장 명확함 (Honor Code) |
-| `top()` 메모리 누수 수정 | `argsort(...)[:k]`가 5만 개짜리 배열 전체를 붙잡아 test 예측에서 약 37GB 사용 → 30GB 인스턴스가 다운됨 |
-| `--predict-from`, `--cache-dir`, 순위 계산 체크포인트 | 중단된 실행을 학습 없이 이어서 예측 |
+| 버전 | 변경 | 근거 |
+|---|---|---|
+| v1 | BM25 `k1=1.2, b=0.75` → `k1=8.0, b=1.0` | 2,000개 검증 쿼리에서 BM25 단독 R@10 0.294 → 0.453, R@100 0.610 → 0.812 |
+| v1 | 학습 배치 8 → 64, epoch 2 → 3, warmup + linear decay | 배치 내 오답 수 증가 |
+| v1 | 최종 모델을 train 전체로 재학습 | 학습에서 빠지던 20% 상품도 임베딩 학습 |
+| v1 | 기본 모델 e5-small-v2 → contriever-msmarco | 학습 데이터 출처가 가장 명확함 (Honor Code) |
+| v1 | `top()` 메모리 누수 수정 | `argsort(...)[:k]`가 5만 개짜리 배열 전체를 붙잡아 test 예측에서 약 37GB 사용 → 30GB 인스턴스가 다운됨 |
+| v1 | `--predict-from`, `--cache-dir`, 순위 계산 체크포인트 | 중단된 실행을 학습 없이 이어서 예측 |
+| v2 | 모델이 뽑은 hard negative로 2라운드 학습, 쿼리당 오답 1 → 2개 | Kaggle 0.6645 → 0.71094 (아래 세 항목 합산 효과) |
+| v2 | 점수 가중합 결합 (tune에서 가중치 탐색) | 같은 실행 안에서 RRF와 비교 |
+| v2 | 카테고리 채널 | 리뷰 → 카테고리 정확도 약 0.67 (500개 클래스) |
+| v2 | CPU 순위 계산을 `ranking.py`로 분리 | torch 없이 실데이터로 테스트 가능 |
 
-## AWS SageMaker에서 실행 (수업 환경: ml.g6.2xlarge, NVIDIA L4)
+## AWS SageMaker에서 실행 (수업 환경: ml.g6.2xlarge, NVIDIA L4 24GB, RAM 30GB)
 
 JupyterLab의 `conda_pytorch` 노트북에서 실행한다. torch는 커널에 설치된 것을 그대로 쓴다.
 
@@ -102,10 +95,42 @@ os.environ["HF_HOME"] = "/home/ec2-user/SageMaker/hf"   # 모델 캐시를 영�
 ```bash
 # 동작 확인 (수 분)
 !python retrieval.py --data data --quick --epochs 1 --output smoke
-# 전체 실행: 검증용 학습 → train 전체 재학습 → 예측 (약 3시간)
-!OMP_NUM_THREADS=4 nice -n 10 python retrieval.py --data data --student-id 학번 --cache-dir outputs_e5/cache > run.log 2>&1
-# 학습된 모델로 예측만 다시 (중단됐을 때)
-!OMP_NUM_THREADS=4 nice -n 10 python retrieval.py --data data --student-id 학번 --predict-from outputs_e5/full_model --fixed-method hybrid --cache-dir outputs_e5/cache > predict.log 2>&1
+# 전체 재현 (1단계 + 2단계)
+!bash run_all.sh 학번
+# 2단계만 (1단계 모델이 있을 때)
+!PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True OMP_NUM_THREADS=4 nice -n 10 python retrieval.py \
+    --data data --student-id 학번 \
+    --init-model outputs_e5/finetuned_model --init-full-model outputs_e5/full_model \
+    --negatives model --epochs 2 --learning-rate 1e-5 --grad-checkpointing \
+    --cache-dir outputs_e5/cache --output outputs_v2 > run_v2.log 2>&1
+# 중단됐을 때: 학습된 모델로 예측만 다시 (인코딩·순위 계산 결과 재사용)
+!python retrieval.py --data data --student-id 학번 --init-model outputs_e5/finetuned_model \
+    --predict-from outputs_v2/full_model --cache-dir outputs_e5/cache --output outputs_v2 > predict.log 2>&1
 ```
 
-출력을 파일로만 보내면 Jupyter 화면 부담이 적다. 진행 상황은 `run.log`를 열거나 Terminal에서 `tail -f run.log`로 본다.
+진행 상황은 Terminal에서 `tail -f run_v2.log`로 본다. 출력을 파일로만 보내면 Jupyter 화면 부담이 적다.
+
+### 출력 (`outputs_v2/`)
+
+- `학번_final.csv`: tune 점수가 가장 높은 방식의 test 예측 (Kaggle 제출 파일)
+- `ablation_*.csv`: 채널별, RRF 예측
+- `variant_*.csv`: Kaggle 비교용 변형
+- `metrics.json`: epoch별 tune 점수, 방식별 tune/holdout Recall@10, 결합 가중치, 선택된 방식
+- `finetuned_model/`, `full_model/`: 2라운드 모델
+
+## 문제 해결
+
+| 증상 | 원인과 해결 |
+|---|---|
+| `CUDA out of memory` (학습 중) | 쿼리당 오답 2개면 한 step에 상품이 최대 192개 올라감 → `--grad-checkpointing`과 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` 사용. 그래도 부족하면 `--hard-negatives 1` |
+| Jupyter가 응답하지 않음 (test 예측 중) | v1의 `top()` 메모리 누수로 RAM 30GB를 넘음 → 수정됨. 출력은 로그 파일로 보내고 `OMP_NUM_THREADS=4 nice -n 10`으로 CPU 여유를 남김 |
+| 실행이 중간에 끊김 | `--cache-dir`과 `--predict-from`으로 다시 실행하면 저장된 인코딩과 순위 계산 결과(2,000개 단위)를 재사용 |
+
+## 파일 구성
+
+| 파일 | 내용 |
+|---|---|
+| `retrieval.py` | 데이터 분할, 토큰화, Contriever 학습(1·2라운드), 인코딩, 실행 흐름 |
+| `ranking.py` | BM25·문자 TF-IDF, 카테고리 분류기, 후보 풀, 점수 결합, 가중치 탐색, dual-softmax (torch 불필요) |
+| `run_all.sh` | 최고 점수 재현 스크립트 |
+| `requirements.txt` | 패키지 버전 |
