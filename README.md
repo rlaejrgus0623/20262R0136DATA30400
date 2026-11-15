@@ -2,7 +2,7 @@
 
 같은 상품의 리뷰 5개를 받아, 상품 5만 개의 카탈로그에서 해당 상품일 가능성이 높은 상품 ID 10개를 찾는다. 평가 지표는 Recall@10이다.
 
-**최고 점수: Kaggle public Recall@10 0.73743** (`outputs_v4/학번_final.csv`)
+**최고 점수: Kaggle public Recall@10 약 0.7380** (`outputs_v5/학번_final.csv`)
 
 ## 결과
 
@@ -13,7 +13,8 @@
 | v2 (`kaggle-0.7109` 브랜치) | 모델이 뽑은 hard negative로 2라운드 학습, tune에서 찾은 가중치로 점수 결합, 카테고리 채널 | 0.661 | 0.71094 |
 | v3 (`kaggle-0.7207` 브랜치) | cross-encoder(MiniLM)로 상위 50개 재정렬 | 0.6705 | 0.72071 |
 | v3b | MiniLM 재정렬 학습 설정 조정 | 0.679 | 0.72696 |
-| **v4 (`kaggle-0.7374` 브랜치, `main`)** | **재정렬 모델을 ELECTRA-base cross-encoder로 교체 (3 epoch, 쿼리당 상품 16개)** | 로그 확인 후 기입 | **0.73743** |
+| v4 (`kaggle-0.7374` 브랜치) | 재정렬 모델을 ELECTRA-base cross-encoder로 교체 (쿼리당 상품 16개) | 0.696 | 0.73743 |
+| **v5 (`kaggle-0.7380` 브랜치, `main`)** | **3라운드 시도(탈락), train 리뷰 채널(가중치 0.05), 재정렬기를 train 전체로 재학습** | **0.696 (검증 가능한 부분)** | **약 0.7380** |
 
 방식별 Recall@10 (holdout 2,000개, 학습·선택에 쓰지 않은 상품):
 
@@ -24,7 +25,7 @@
 
 v3 재정렬 (holdout): 가중합 0.661 → **재정렬 결합 0.6705** (+0.95%p). Kaggle public도 0.71094 → 0.72071 (+0.98%p)로 같은 폭이 올랐다.
 
-v3b → v4: 재정렬 모델을 MiniLM-L6(2,200만 파라미터)에서 ELECTRA-base(1억 1천만 파라미터)로 바꿨다. bi-encoder와 후보는 v2 그대로이고, Kaggle public은 0.72696 → 0.73743 (+1.05%p)이다.
+v3b → v4: 재정렬 모델을 MiniLM-L6(2,200만 파라미터)에서 ELECTRA-base(1억 1천만 파라미터)로 바꿨다. bi-encoder와 후보는 v2 그대로이고, holdout은 0.679 → 0.696 (+1.7%p), Kaggle public은 0.72696 → 0.73743 (+1.05%p)이다. holdout 0.696은 v5 실행에서 같은 모델·같은 후보로 다시 잰 값이다. 재정렬기 단독은 tune 0.6765로 bi-encoder 결합(0.674)과 비슷하고, 둘을 섞으면(λ=0.75) 0.713이 된다. tune 기준 1 epoch에서 가장 높았고 더 학습해도 오르지 않았다.
 
 - 2라운드 학습: 파인튜닝 단독 0.578 → 0.633 (+5.5%p). tune 기준 epoch 0(시작 모델) 0.595 → epoch 1 0.633 → epoch 2 0.6385.
 - 점수 결합: 같은 v2 모델에서 RRF 0.615 → 가중합 0.661 (+4.6%p). 찾은 가중치는 파인튜닝 3.0, BM25 0.25, 카테고리 0.25, 문자 0.1, 사전학습 0.1이다.
@@ -49,7 +50,7 @@ Kaggle public 리더보드는 test의 약 50%로 계산되고, 최종 순위는 
 
 - epoch, 결합 방식, 가중치는 모두 **tune 구간**에서 고른다.
 - 성능은 **holdout 구간**으로 판단한다.
-- 리더보드는 holdout에서 고른 결과가 test에서도 같은 방향인지 확인하는 데만 쓴다. v0 → v1 → v2 → v3 → v3b 동안 holdout과 리더보드는 같은 방향으로 움직였다.
+- 리더보드는 holdout에서 고른 결과가 test에서도 같은 방향인지 확인하는 데만 쓴다. v0 → v1 → v2 → v3 → v3b → v4 동안 holdout과 리더보드는 같은 방향으로 움직였다.
 
 ## 최고 점수 재현
 
@@ -63,6 +64,7 @@ bash run_all.sh 학번
 - 1단계(L4 GPU 기준 약 3시간): BM25 hard negative로 파인튜닝한다. 결과로 `outputs_e5/finetuned_model`(fit 구간만 학습)과 `outputs_e5/full_model`(train 전체 학습)이 생긴다.
 - 2단계(약 1~3시간): 두 모델에서 시작해 2라운드 학습을 하고 점수를 결합한다. 결과로 `outputs_v2/finetuned_model`, `outputs_v2/full_model`이 생긴다.
 - 3단계(약 3~4시간): 2단계 모델의 결합 결과 상위 50개를 ELECTRA cross-encoder로 재정렬한다. 결과로 `outputs_v4/학번_final.csv`(제출 파일)가 생긴다.
+- v5: 이어서 `bash run_v5.sh 학번`(약 6시간)을 실행하면 `outputs_v5/학번_final.csv`가 생긴다.
 - 이전 단계 모델이 이미 있으면 그 단계는 건너뛴다. GPU 연산의 비결정성 때문에 점수가 조금 다를 수 있다.
 
 ## 방법
@@ -85,7 +87,7 @@ bash run_all.sh 학번
 4. **train 전체 재학습**: 고른 epoch 수만큼 train 20,000개 전체로 다시 학습해 test 예측에 쓴다. test 정답의 상당수(추정 약 46%)가 train 상품이라서, 학습에서 빠지는 상품이 없게 하려는 것이다.
 5. **점수 결합**: 채널 점수를 쿼리마다 카탈로그 전체 기준 z-score로 바꾼다. tune 구간에서 좌표 상승법으로 가중치를 찾고, 같은 실행 안에서 v1 방식(RRF)과 비교해 tune 점수가 더 높은 방식을 최종으로 고른다.
 6. **카테고리 채널**: 리뷰 → 카테고리, 상품 메타데이터 → 카테고리 분류기(TF-IDF + 로지스틱 회귀, 500개 클래스)를 학습한다. 라벨이 있는 상품은 out-of-fold 예측을 쓴다. 실제 라벨을 그대로 쓰면 그 상품들만 확신도가 높아져 모든 쿼리에서 순위가 올라가기 때문이다.
-7. **cross-encoder 재정렬**: bi-encoder는 리뷰와 상품을 따로 인코딩해서, 같은 카테고리의 비슷한 상품을 구분하기 어렵다. cross-encoder는 `[CLS] 리뷰(256토큰) [SEP] 제목 | 판매처 | 특징 | 설명(224토큰) [SEP]`을 한 번에 읽고 점수 하나를 낸다. fit 쿼리마다 정답 1개와 비슷한 오답 15개(2단계 모델의 상위 30위 + BM25 상위 8개에서 추출)를 묶어, 정답을 고르는 softmax loss로 학습한다(ELECTRA-base, 배치 4쿼리, 학습률 2e-5, 최대 3 epoch, gradient checkpointing). v3의 MiniLM은 오답 7개, 배치 8, 학습률 3e-5, 2 epoch였다. 결합 결과 상위 50개에 대해 z(재정렬) + λ·z(가중합)으로 다시 정렬한다. epoch와 λ는 tune에서 고르며(λ=1.0), tune에서 가중합을 이기지 못하면 쓰지 않는다.
+7. **cross-encoder 재정렬**: bi-encoder는 리뷰와 상품을 따로 인코딩해서, 같은 카테고리의 비슷한 상품을 구분하기 어렵다. cross-encoder는 `[CLS] 리뷰(256토큰) [SEP] 제목 | 판매처 | 특징 | 설명(224토큰) [SEP]`을 한 번에 읽고 점수 하나를 낸다. fit 쿼리마다 정답 1개와 비슷한 오답 15개(2단계 모델의 상위 30위 + BM25 상위 8개에서 추출)를 묶어, 정답을 고르는 softmax loss로 학습한다(ELECTRA-base, 배치 4쿼리, 학습률 2e-5, 최대 3 epoch 중 tune에서 고른 1 epoch, gradient checkpointing). v3의 MiniLM은 오답 7개, 배치 8, 학습률 3e-5, 2 epoch였다. 결합 결과 상위 50개에 대해 z(재정렬) + λ·z(가중합)으로 다시 정렬한다. epoch와 λ는 tune에서 고르며(λ=1.0), tune에서 가중합을 이기지 못하면 쓰지 않는다.
 
 ### 참고용 변형 (채점·선택에 쓰지 않음)
 
@@ -94,7 +96,7 @@ bash run_all.sh 학번
 - `variant_neighbor_w*.csv`: test 리뷰와 각 train 상품의 리뷰 묶음 사이 유사도를 채널로 추가한다.
 - `variant_dualsoftmax.csv`: P(상품|쿼리)와 P(쿼리|상품)을 결합한다. "test 정답 상품이 서로 겹치지 않는다"는 데이터 구조를 이용하는 방식이라, 모델 성능 개선으로 보지 않는다.
 
-### v5 (실험 중, `improve-v2` 브랜치): 남은 개선 4가지를 한 번에, 단계별로 검증
+### v5: 남은 개선 4가지를 한 번에, 단계별로 검증
 
 `bash run_v5.sh 학번`으로 실행한다(`outputs_v2/`, `outputs_v4/reranker` 필요). 한 번에 돌리지만 각 단계는 tune에서 이겨야만 쓰고, holdout 점수를 단계마다 `run_v5.log`에 남긴다.
 
@@ -104,6 +106,15 @@ bash run_all.sh 학번
 | B | train 리뷰 채널(`--neighbor`): test 리뷰와 각 train 상품의 학습 리뷰 사이 유사도 | 대리 검증(아래)에서 tune +0.5%p 이상일 때만. holdout 대리 점수를 정답이 학습 상품인 경우/아닌 경우로 나눠 기록 |
 | A | v4 ELECTRA 재정렬기를 새 후보에 적용(λ는 tune에서 다시 탐색) | tune에서 가중합보다 높을 때만 |
 | D | 같은 방식으로 ELECTRA를 train 20,000개 전체로 새로 학습(`--rerank-full`) | holdout도 학습에 들어가 검증 불가. bi-encoder의 train 전체 재학습과 같은 원리. 학습이 잘못되면(학습한 holdout에서 A의 holdout 점수보다 낮으면) A의 재정렬기로 되돌림 |
+
+결과 (`run_v5.log`, L4 기준 약 6시간 20분):
+
+| 단계 | 결과 | 채택 |
+|---|---|---|
+| C | tune: epoch 0(v2) 0.6385 → epoch 1 0.633 → epoch 2 0.632 | 탈락, v2 모델 유지. 같은 방식의 학습은 v2에서 포화 |
+| B | 대리 tune: 가중치 0 0.5715 → 0.05 0.577 (+0.55%p), 0.1 이상부터 하락(1.5에서 0.431). 대리 holdout 0.585 → 0.588: 정답이 학습 상품이면 0.571 → 0.587 (+1.6%p), 아니면 0.597 → 0.589 (−0.8%p) | 가중치 0.05로 채택했지만 효과는 노이즈 수준. 학습 리뷰가 있는 오답 상품도 같이 올라가서 가중치를 키우면 손해 |
+| A | 재정렬: tune 0.674 → 0.713, holdout 0.661 → 0.696 | 채택 |
+| D | 학습한 holdout에서 0.7145 (A는 학습 안 한 holdout 0.696), 정상 학습 확인 | 채택. Kaggle 기준 v4 대비 +0.06%p로 효과 거의 없음 |
 
 **B의 대리 검증**: tune/holdout 정답은 fit에 없는 상품이라 train 리뷰 채널을 그대로는 검증할 수 없다. 그래서 tune 쿼리마다 리뷰 3개만 쿼리로 쓰고, 46%(test 정답 중 train 상품 비율 추정치)의 쿼리는 나머지 리뷰 2개를 정답 상품의 "알려진 학습 리뷰"로 둔다. fit 상품은 원래 학습 리뷰를 그대로 쓴다. 이렇게 하면 test와 같이 "일부 정답만 학습 리뷰가 있고, 학습 리뷰가 있는 오답도 많은" 상황에서 가중치를 고를 수 있다. 한계: 대리 쿼리는 리뷰 3개(test는 5개), 알려진 리뷰는 2개(test는 5개)라 실제 효과와 크기가 다를 수 있다.
 
@@ -140,6 +151,9 @@ Contriever의 main 브랜치에는 `pytorch_model.bin`만 있다. 그래서 Hugg
 | v3 | cross-encoder 재정렬(`--rerank`) | holdout 0.661 → 0.6705, Kaggle 0.71094 → 0.72071 |
 | v3b | MiniLM 재정렬 학습 설정 조정 | holdout 0.6705 → 0.679, Kaggle 0.72071 → 0.72696 |
 | v4 | 재정렬 모델 MiniLM → ELECTRA-base, 쿼리당 상품 8 → 16개, 3 epoch | Kaggle 0.72696 → 0.73743. 큰 모델이 같은 카테고리의 비슷한 상품을 더 잘 구분 |
+| v5 | bi-encoder 3라운드 | tune 0.6385 → 0.633으로 탈락 |
+| v5 | train 리뷰 채널 + 대리 검증(`--neighbor`) | 대리 holdout +0.3%p (학습 상품 +1.6%p, 나머지 −0.8%p), 가중치 0.05 |
+| v5 | 재정렬기를 train 전체로 재학습(`--rerank-full`) | Kaggle 0.73743 → 약 0.7380 (B 포함) |
 | v4 | safetensors 변환 PR 자동 사용, `--rerank-grad-checkpointing` | ELECTRA 저장소에 `.bin`만 있어 최신 torch에서 로딩 실패, 상품 16개 × 480토큰 학습 시 메모리 부족 |
 
 ## AWS SageMaker에서 실행 (수업 환경: ml.g6.2xlarge, NVIDIA L4 24GB, RAM 30GB)
@@ -200,5 +214,5 @@ os.environ["HF_HOME"] = "/home/ec2-user/SageMaker/hf"   # 모델 캐시를 영�
 | `retrieval.py` | 데이터 분할, 토큰화, Contriever 학습(1·2라운드), cross-encoder 재정렬, 인코딩, 실행 흐름 |
 | `ranking.py` | BM25·문자 TF-IDF, 카테고리 분류기, 후보 풀, 점수 결합, 가중치 탐색, 재정렬 점수 결합, 오류 분석, dual-softmax (torch 불필요) |
 | `run_all.sh` | 최고 점수 재현 스크립트 |
-| `run_v5.sh` | v5 실험(C→B→A→D) 실행 스크립트 |
+| `run_v5.sh` | v5(C→B→A→D) 실행 스크립트, `run_all.sh` 다음에 실행 |
 | `requirements.txt` | 패키지 버전 |
