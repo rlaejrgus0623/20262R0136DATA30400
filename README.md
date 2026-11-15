@@ -94,6 +94,19 @@ bash run_all.sh 학번
 - `variant_neighbor_w*.csv`: test 리뷰와 각 train 상품의 리뷰 묶음 사이 유사도를 채널로 추가한다.
 - `variant_dualsoftmax.csv`: P(상품|쿼리)와 P(쿼리|상품)을 결합한다. "test 정답 상품이 서로 겹치지 않는다"는 데이터 구조를 이용하는 방식이라, 모델 성능 개선으로 보지 않는다.
 
+### v5 (실험 중, `improve-v2` 브랜치): 남은 개선 4가지를 한 번에, 단계별로 검증
+
+`bash run_v5.sh 학번`으로 실행한다(`outputs_v2/`, `outputs_v4/reranker` 필요). 한 번에 돌리지만 각 단계는 tune에서 이겨야만 쓰고, holdout 점수를 단계마다 `run_v5.log`에 남긴다.
+
+| 단계 | 내용 | 채택 조건 / 확인 방법 |
+|---|---|---|
+| C | bi-encoder 3라운드: v2 모델에서 시작해, v2 모델이 직접 뽑은 오답으로 2 epoch 더 학습 | tune에서 epoch 0(v2 모델)보다 높을 때만. 아니면 v2 모델 재사용 |
+| B | train 리뷰 채널(`--neighbor`): test 리뷰와 각 train 상품의 학습 리뷰 사이 유사도 | 대리 검증(아래)에서 tune +0.5%p 이상일 때만. holdout 대리 점수를 정답이 학습 상품인 경우/아닌 경우로 나눠 기록 |
+| A | v4 ELECTRA 재정렬기를 새 후보에 적용(λ는 tune에서 다시 탐색) | tune에서 가중합보다 높을 때만 |
+| D | 같은 방식으로 ELECTRA를 train 20,000개 전체로 새로 학습(`--rerank-full`) | holdout도 학습에 들어가 검증 불가. bi-encoder의 train 전체 재학습과 같은 원리. 학습이 잘못되면(학습한 holdout에서 A의 holdout 점수보다 낮으면) A의 재정렬기로 되돌림 |
+
+**B의 대리 검증**: tune/holdout 정답은 fit에 없는 상품이라 train 리뷰 채널을 그대로는 검증할 수 없다. 그래서 tune 쿼리마다 리뷰 3개만 쿼리로 쓰고, 46%(test 정답 중 train 상품 비율 추정치)의 쿼리는 나머지 리뷰 2개를 정답 상품의 "알려진 학습 리뷰"로 둔다. fit 상품은 원래 학습 리뷰를 그대로 쓴다. 이렇게 하면 test와 같이 "일부 정답만 학습 리뷰가 있고, 학습 리뷰가 있는 오답도 많은" 상황에서 가중치를 고를 수 있다. 한계: 대리 쿼리는 리뷰 3개(test는 5개), 알려진 리뷰는 2개(test는 5개)라 실제 효과와 크기가 다를 수 있다.
+
 ## 사전학습 모델과 Honor Code
 
 과제는 공개 사전학습 모델 사용을 허용하되 Amazon 상품 데이터로 파인튜닝된 모델은 제외한다. 그래서 학습 데이터가 가장 명확하게 공개된 모델을 기본값으로 쓴다.
@@ -187,4 +200,5 @@ os.environ["HF_HOME"] = "/home/ec2-user/SageMaker/hf"   # 모델 캐시를 영�
 | `retrieval.py` | 데이터 분할, 토큰화, Contriever 학습(1·2라운드), cross-encoder 재정렬, 인코딩, 실행 흐름 |
 | `ranking.py` | BM25·문자 TF-IDF, 카테고리 분류기, 후보 풀, 점수 결합, 가중치 탐색, 재정렬 점수 결합, 오류 분석, dual-softmax (torch 불필요) |
 | `run_all.sh` | 최고 점수 재현 스크립트 |
+| `run_v5.sh` | v5 실험(C→B→A→D) 실행 스크립트 |
 | `requirements.txt` | 패키지 버전 |

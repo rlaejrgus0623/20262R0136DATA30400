@@ -7,6 +7,7 @@ Kaggle-only variants (train-review neighbours, dual-softmax assignment).
 import argparse
 import csv
 import json
+import time
 import os
 import random
 import re
@@ -52,7 +53,7 @@ METHODS = CHANNELS + ("rrf", "fused", "rerank")
 
 
 def log(message):
-    print(message, flush=True)
+    print(f"[{time.strftime('%m-%d %H:%M')}] {message}", flush=True)
 
 
 def preset(model_name):
@@ -336,13 +337,15 @@ def rerank_scores(reranker, queries, products, items, batch=256, label=""):
     return out
 
 
-def train_reranker(reranker, queries, products, gold, negatives, args, rng, on_epoch_end):
+def train_reranker(reranker, queries, products, gold, negatives, args, rng, on_epoch_end,
+                   epochs=None, lr=None):
     group = args.rerank_group
-    steps = args.rerank_epochs * ((len(gold) + args.rerank_batch - 1) // args.rerank_batch)
-    optimizer = torch.optim.AdamW(reranker.model.parameters(), lr=args.rerank_lr, weight_decay=0.01)
+    epochs = args.rerank_epochs if epochs is None else epochs
+    steps = epochs * ((len(gold) + args.rerank_batch - 1) // args.rerank_batch)
+    optimizer = torch.optim.AdamW(reranker.model.parameters(), lr=lr or args.rerank_lr, weight_decay=0.01)
     scheduler = get_linear_schedule_with_warmup(optimizer, int(0.1 * steps), max(steps, 1))
     target_zero = None
-    for epoch in range(1, args.rerank_epochs + 1):
+    for epoch in range(1, epochs + 1):
         reranker.model.train()
         order = rng.permutation(len(gold))
         total = 0.0
@@ -622,6 +625,96 @@ def run(args):
     log("Holdout Recall@10: " + json.dumps({k: round(v, 4) for k, v in hold_scores.items()}))
     log(f"Selected method: {selected}; fusion weights: {weights}; best epoch: {best_epoch}")
 
+    fit_q = None
+    if args.rerank or args.neighbor:
+        fit_q = encode(model, tokenizer, query_tokens[0], args, device, "validation fit queries")
+
+    neighbor_weight, neighbor_info = 0.0, {}
+    if args.neighbor:
+        # Test queries often describe products that also appear in train_gold, so the training
+        # reviews of a candidate are evidence. tune/holdout gold products never appear in fit, so a
+        # proxy is built: each query keeps 3 of its reviews; for a random `seen_fraction` of queries
+        # the other reviews become "known training reviews" of the gold product. Fit products keep
+        # their full training reviews (embedded by the fit-trained model, as at test time).
+        log(f"Proxy validation for the training-review channel (seen fraction {args.seen_fraction})...")
+        base_model = load_model(args.model, load_options, device, args)
+        known_items = [gold_fit]
+        known_embs = [fit_q]
+        proxies = {}
+        for split_idx, label, gold_split in ((1, "tune", gold_tune), (2, "holdout", gold_hold)):
+            groups = review_groups[split_idx]
+            prng = np.random.default_rng(SEED + split_idx)
+            seen = prng.random(len(groups)) < args.seen_fraction
+            q_groups, k_groups, seen_rows = [], [], []
+            for r, g in enumerate(groups):
+                cut = 3 if len(g) >= 4 else max(1, len(g) - 1)
+                q_groups.append(g[:cut])
+                if seen[r] and len(g) > cut:
+                    k_groups.append(g[cut:])
+                    seen_rows.append(r)
+            q_tok = tokenize_reviews(tokenizer, q_groups, args.query_length, cfg["query_prefix"])
+            k_tok = tokenize_reviews(tokenizer, k_groups, args.query_length, cfg["query_prefix"])
+            proxies[label] = {
+                "texts": [" ".join(g) for g in q_groups], "gold": gold_split,
+                "seen": np.isin(np.arange(len(groups)), seen_rows),
+                "base_q": encode(base_model, tokenizer, q_tok, args, device, f"proxy {label} (pretrained)"),
+                "val_q": encode(model, tokenizer, q_tok, args, device, f"proxy {label}"),
+                "known_q": (encode(model, tokenizer, k_tok, args, device, f"proxy {label} known reviews")
+                            if k_tok else fit_q[:0]),
+                "known_items": gold_split[np.asarray(seen_rows, dtype=np.int64)],
+            }
+        del base_model
+        names_nb = names + ["neighbor"]
+        proxy_results = {}
+        for label, px in proxies.items():
+            k_emb = torch.cat([fit_q, px["known_q"]]).to(device)
+            k_items = np.concatenate([gold_fit, px["known_items"]])
+
+            @torch.inference_mode()
+            def proxy_neighbor(queries, k_emb=k_emb, k_items=k_items):
+                sims = (queries.to(device) @ k_emb.T).float().cpu().numpy()
+                out = np.full((len(sims), len(item_ids)), np.nan, dtype=np.float32)
+                out[:, k_items] = sims
+                return out
+
+            pools_px, z_px = build_pools(channel_fn(px["texts"], px["base_q"], px["val_q"], base_docs, val_docs,
+                                                    category, proxy_neighbor), len(px["gold"]), names_nb, log=log)
+            proxy_results[label] = (pools_px, z_px, px["gold"], px["seen"])
+            del k_emb
+        grid = (0.0, 0.05, 0.1, 0.2, 0.3, 0.5, 0.75, 1.0, 1.5)
+
+        def proxy_recall(label, w, mask=None):
+            pools_px, z_px, gold_px, seen_px = proxy_results[label]
+            hit = top_items(pools_px, weighted_scores(pools_px, z_px, names_nb, dict(weights, neighbor=w)))
+            hit = (hit == gold_px[:, None]).any(axis=1)
+            return float(hit[mask].mean()) if mask is not None else float(hit.mean())
+
+        curve = {w: proxy_recall("tune", w) for w in grid}
+        best_w = max(curve, key=lambda w: (curve[w], -w))
+        if curve[best_w] < curve[0.0] + args.neighbor_min_gain:
+            best_w = 0.0
+        if args.neighbor_weight is not None:
+            best_w = args.neighbor_weight
+            curve.setdefault(best_w, proxy_recall("tune", best_w))
+            log(f"Training-review channel weight fixed by --neighbor-weight: {best_w}")
+        neighbor_weight = float(best_w)
+        seen_t, seen_h = proxy_results["tune"][3], proxy_results["holdout"][3]
+        neighbor_info = {
+            "weight": neighbor_weight, "seen_fraction": args.seen_fraction,
+            "tune_proxy_curve": {str(w): v for w, v in curve.items()},
+            "tune_proxy": {"off": curve[0.0], "on": curve[best_w]},
+            "holdout_proxy": {
+                "off": proxy_recall("holdout", 0.0), "on": proxy_recall("holdout", neighbor_weight),
+                "seen_off": proxy_recall("holdout", 0.0, seen_h), "seen_on": proxy_recall("holdout", neighbor_weight, seen_h),
+                "unseen_off": proxy_recall("holdout", 0.0, ~seen_h),
+                "unseen_on": proxy_recall("holdout", neighbor_weight, ~seen_h)},
+        }
+        log("Proxy tune Recall@10 by neighbour weight: " + json.dumps({str(w): round(v, 4) for w, v in curve.items()}))
+        hp = neighbor_info["holdout_proxy"]
+        log(f"Training-review channel weight {neighbor_weight}: proxy holdout {hp['off']:.4f} -> {hp['on']:.4f} "
+            f"(seen gold {hp['seen_off']:.4f} -> {hp['seen_on']:.4f}, unseen gold {hp['unseen_off']:.4f} -> {hp['unseen_on']:.4f})")
+        del proxies, proxy_results
+
     reranker, rerank_info = None, {}
     if args.rerank:
         log(f"Preparing reranker {args.rerank_model}...")
@@ -629,12 +722,10 @@ def run(args):
         rerank_queries = [budget_tokens(reranker.tokenizer, groups, args.rerank_query_length)
                           for groups in review_groups]
         rerank_products = reranker.products(fields, args.rerank_product_length)
-        fit_q = encode(model, tokenizer, query_tokens[0], args, device, "validation fit queries")
         dense_negs = mine_model_negatives(fit_q, val_docs, gold_fit, device,
                                           args.rerank_skip, args.rerank_neg_depth)
         rerank_negs = [np.unique(np.r_[a, b]) for a, b in
                        zip(mine_negatives(lexical, texts[0], gold_fit), dense_negs)]
-        del fit_q
         k = args.rerank_depth
         tune_items, tune_first = top_candidates(pools_tune, weighted_scores(pools_tune, z_tune, names, weights), k)
         hold_items, hold_first = top_candidates(pools_hold, weighted_scores(pools_hold, z_hold, names, weights), k)
@@ -654,12 +745,15 @@ def run(args):
                 state.update(best=score, epoch=epoch, **{"lambda": lam})
                 reranker.save(args.output / "reranker")
 
-        log(f"Training the reranker on {len(fit)} fit queries ({args.rerank_group} products per query)...")
-        train_reranker(reranker, rerank_queries[0], rerank_products, gold_fit, rerank_negs, args, rng,
-                       evaluate_reranker)
+        if Path(str(args.rerank_model)).exists():  # already-trained reranker: epoch 0 = as it is
+            evaluate_reranker(0)
+        if args.rerank_epochs > 0:
+            log(f"Training the reranker on {len(fit)} fit queries ({args.rerank_group} products per query)...")
+            train_reranker(reranker, rerank_queries[0], rerank_products, gold_fit, rerank_negs, args, rng,
+                           evaluate_reranker)
         rerank_info = {"epoch": state["epoch"], "lambda": state["lambda"], "by_epoch": state["by_epoch"],
                        "depth": k}
-        if state["epoch"] > 0:
+        if state["lambda"] is not None:  # beat fused on tune at some epoch (0 = starting reranker)
             del reranker
             reranker = Reranker(args.output / "reranker", device, args)
             ce = rerank_scores(reranker, rerank_queries[2], rerank_products, hold_items, label="holdout")
@@ -678,7 +772,7 @@ def run(args):
     if args.diagnose:
         diagnose(args, hold, review_groups[2], gold_hold, pools_hold, z_hold, names, weights,
                  category, catalog, lookup, {lookup[r["item_id"]] for r in fit})
-    del pools_tune, z_tune, pools_hold, z_hold, val_docs, val_q
+    del pools_tune, z_tune, pools_hold, z_hold, val_docs, val_q, fit_q
 
     metrics = {
         "model": args.model, "init_model": str(args.init_model), "init_full_model": str(args.init_full_model),
@@ -687,7 +781,7 @@ def run(args):
         "bm25_k1": args.bm25_k1, "bm25_b": args.bm25_b, "category": args.category,
         "best_epoch": best_epoch, "epoch_scores": epoch_scores, "selected_method": selected,
         "fusion_weights": weights, "tune_recall_at_10": tune_scores, "holdout_recall_at_10": hold_scores,
-        "reranker": rerank_info,
+        "reranker": rerank_info, "neighbor": neighbor_info,
         "fit_rows": len(fit), "tune_rows": len(tune), "holdout_rows": len(hold), "quick": args.quick,
     }
     (args.output / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
@@ -702,7 +796,7 @@ def run(args):
     elif args.full_train and not args.quick and best_epoch == 0:
         # Round 2 never beat its starting model on tune: keep the starting models as they are.
         final_source = args.init_full_model or val_source
-        log(f"Round 2 did not beat the starting model on tune: predicting with {final_source}.")
+        log(f"The new training round did not beat its starting model on tune: predicting with {final_source}.")
         del model
         model = load_model(final_source, load_options, device, args)
     elif args.full_train and not args.quick:
@@ -750,15 +844,51 @@ def run(args):
         out[:, train_items] = sims
         return out
 
+    full_epochs = (rerank_info.get("epoch", 0) if args.rerank_full_epochs is None
+                   else args.rerank_full_epochs)
+    if reranker is not None and args.rerank_full and not args.quick and full_epochs > 0:
+        # D: the phase-1 recipe again, on all labelled queries (fit + tune + holdout), with negatives
+        # mined by the final bi-encoder. It cannot be validated (holdout is now training data), so a
+        # sanity gate only checks that training worked: on the (now seen) holdout queries it must not
+        # fall below the phase-1 reranker's honest holdout score.
+        source = args.rerank_full_from or args.rerank_model
+        log(f"Training the final reranker from {source} on all {len(labelled)} labelled queries "
+            f"for {full_epochs} epoch(s)...")
+        del reranker
+        reranker = Reranker(source, device, args)
+        dense_negs = mine_model_negatives(train_q, final_docs, gold_all, device,
+                                          args.rerank_skip, args.rerank_neg_depth)
+        full_negs = [np.unique(np.r_[a, b]) for a, b in
+                     zip(mine_negatives(lexical, texts[0] + texts[1] + texts[2], gold_all), dense_negs)]
+        del dense_negs
+        full_dir_rr = args.output / "reranker_full"
+        train_reranker(reranker, rerank_queries[0] + rerank_queries[1] + rerank_queries[2], rerank_products,
+                       gold_all, full_negs, args, rng, lambda epoch: reranker.save(full_dir_rr),
+                       epochs=full_epochs)
+        del full_negs
+        ce = rerank_scores(reranker, rerank_queries[2], rerank_products, hold_items, label="holdout (seen)")
+        seen_score = recall_at_10(
+            top_items(hold_items, combine_rerank(hold_items, ce, hold_first, rerank_info["lambda"])), gold_hold)
+        passed = seen_score >= hold_scores["rerank"] - 0.01
+        rerank_info.update(full_source=str(source), full_epochs=full_epochs,
+                           full_sanity_seen_holdout=seen_score, full_used=bool(passed))
+        log(f"Final reranker sanity check (holdout was in its training data, so this is NOT a validation "
+            f"score): {seen_score:.4f} vs phase-1 honest holdout {hold_scores['rerank']:.4f} -> "
+            f"{'using the final reranker' if passed else 'FAILED: falling back to the phase-1 reranker'}")
+        if not passed:
+            del reranker
+            reranker = Reranker(args.output / "reranker", device, args)
+
     names_test = names + ["neighbor"]
-    log("Scoring test queries...")
+    weights_test = dict(weights, neighbor=neighbor_weight)
+    log(f"Scoring test queries (training-review channel weight {neighbor_weight})...")
     pools, z = build_pools(channel_fn(texts[3], base_q[2], test_q, base_docs, final_docs, category,
                                       neighbor),
                            len(test), names_test, checkpoint=args.output / f"pools_test_{final_tag}",
                            log=log)
-    preds = method_predictions(pools, z, names_test, weights)
+    preds = method_predictions(pools, z, names_test, weights_test)
     if reranker is not None:
-        items, first = top_candidates(pools, weighted_scores(pools, z, names_test, weights), args.rerank_depth)
+        items, first = top_candidates(pools, weighted_scores(pools, z, names_test, weights_test), args.rerank_depth)
         ce = rerank_scores(reranker, rerank_queries[3], rerank_products, items, label="test")
         preds["rerank"] = top_items(items, combine_rerank(items, ce, first, rerank_info["lambda"]))
     for name, rankings in preds.items():
@@ -768,7 +898,7 @@ def run(args):
 
     # Kaggle-only variants (cannot be validated locally: tune/holdout gold are never train products)
     if not args.quick:
-        base = (weighted_scores(pools, z, names_test, weights) if selected != "rrf"
+        base = (weighted_scores(pools, z, names_test, weights_test) if selected != "rrf"
                 else rrf_scores(pools, z, names_test, RRF_WEIGHTS))
         variants = {"variant_dualsoftmax": dual_softmax(pools, base, n_products)}
         for w in args.neighbor_weights:
@@ -783,7 +913,8 @@ def run(args):
         log(f"Main method: {share:.1%} of top-1 picks are training products")
         for name, scores in variants.items():
             save_csv(args.output / f"{name}.csv", test, top_items(pools, scores), item_ids)
-    metrics.update({"final_model": str(final_source), "neighbor_weights": args.neighbor_weights})
+    metrics.update({"final_model": str(final_source), "neighbor_weights": args.neighbor_weights,
+                    "reranker": rerank_info})
     (args.output / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
     log("Done.")
 
@@ -840,6 +971,20 @@ def main():
     parser.add_argument("--rerank-neg-depth", type=int, default=30)
     parser.add_argument("--rerank-skip", type=int, default=0)
     parser.add_argument("--rerank-query-length", type=int, default=256)
+    parser.add_argument("--rerank-full", action="store_true",
+                        help="After selection, continue training the reranker on all labelled queries.")
+    parser.add_argument("--rerank-full-from", default=None,
+                        help="Starting point for --rerank-full (default: --rerank-model).")
+    parser.add_argument("--rerank-full-epochs", type=int, default=None,
+                        help="Epochs for --rerank-full (default: the epoch selected on tune).")
+    parser.add_argument("--neighbor", action="store_true",
+                        help="Add the training-review channel with its weight tuned on a proxy split.")
+    parser.add_argument("--seen-fraction", type=float, default=0.46,
+                        help="Share of proxy queries whose gold has known training reviews (test estimate).")
+    parser.add_argument("--neighbor-weight", type=float, default=None,
+                        help="Fix the training-review channel weight instead of tuning it on the proxy.")
+    parser.add_argument("--neighbor-min-gain", type=float, default=0.005,
+                        help="Minimum proxy tune gain needed to use the training-review channel.")
     parser.add_argument("--rerank-grad-checkpointing", action="store_true",
                         help="Less GPU memory for large rerankers, ~30%% slower.")
     parser.add_argument("--rerank-product-length", type=int, default=224)
@@ -858,6 +1003,8 @@ def main():
         parser.error("--learning-rate must be between 0 and 1.")
     if args.rerank_query_length + args.rerank_product_length + 3 > 512:
         parser.error("Reranker input is limited to 512 tokens (query + product + 3).")
+    if args.rerank_epochs < 0 or not 0 <= args.seen_fraction <= 1:
+        parser.error("--rerank-epochs must be >= 0 and --seen-fraction in [0, 1].")
     if args.rerank_group < 2 or args.rerank_depth < 10:
         parser.error("--rerank-group must be >= 2 and --rerank-depth >= 10.")
     if args.mine_depth <= args.mine_skip:
