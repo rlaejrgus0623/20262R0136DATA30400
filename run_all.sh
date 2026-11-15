@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reproduce the best submission (Kaggle public Recall@10 0.72071) from scratch.
+# Reproduce the best submission (Kaggle public Recall@10 0.73743) from scratch.
 #
 #   bash run_all.sh <STUDENT_ID> [DATA_DIR]
 #
@@ -8,8 +8,8 @@
 # Stage 2 (~1-3 h): round-2 training from those models with hard negatives mined by the
 #   models themselves, tuned score fusion + category channel
 #   -> outputs_v2/finetuned_model, outputs_v2/full_model
-# Stage 3 (~1-2 h): cross-encoder reranking of the top 50 fused candidates
-#   -> outputs_v3/<STUDENT_ID>_final.csv  (the file submitted to Kaggle)
+# Stage 3 (~3-4 h): ELECTRA-base cross-encoder reranking of the top 50 fused candidates
+#   -> outputs_v4/<STUDENT_ID>_final.csv  (the file submitted to Kaggle)
 #
 # A stage is skipped when its models already exist. GPU nondeterminism means scores can
 # differ slightly from the reported ones.
@@ -46,14 +46,16 @@ fi
 
 # stage 2 keeps its starting model when round 2 does not beat it on tune: read the real paths
 FULL=$(python -c "import json; print(json.load(open('outputs_v2/metrics.json'))['final_model'])")
-echo "[stage 3] cross-encoder reranking of $FULL -> outputs_v3/ (log: run_stage3.log)"
-mkdir -p outputs_v3
+echo "[stage 3] ELECTRA cross-encoder reranking of $FULL -> outputs_v4/ (log: run_stage3.log)"
+mkdir -p outputs_v4
 # reuse stage 2's test embeddings and candidate scores (same model), saves ~20 minutes
-[ -d outputs_v2/cache ] && cp -rn outputs_v2/cache outputs_v3/ 2>/dev/null || true
-for d in outputs_v2/pools_test_*; do [ -d "$d" ] && cp -rn "$d" outputs_v3/ 2>/dev/null || true; done
+[ -d outputs_v2/cache ] && cp -rn outputs_v2/cache outputs_v4/ 2>/dev/null || true
+for d in outputs_v2/pools_test_*; do [ -d "$d" ] && cp -rn "$d" outputs_v4/ 2>/dev/null || true; done
 python retrieval.py --data "$DATA" --student-id "$STUDENT_ID" \
-  --init-model outputs_v2/finetuned_model --epochs 0 --predict-from "$FULL" --rerank \
-  --cache-dir outputs_e5/cache --output outputs_v3 > run_stage3.log 2>&1
+  --init-model outputs_v2/finetuned_model --epochs 0 --predict-from "$FULL" \
+  --rerank --rerank-model cross-encoder/ms-marco-electra-base --rerank-epochs 3 --rerank-group 16 \
+  --rerank-batch 4 --rerank-lr 2e-5 --rerank-grad-checkpointing \
+  --cache-dir outputs_e5/cache --output outputs_v4 > run_stage3.log 2>&1
 
-echo "Done: outputs_v3/${STUDENT_ID}_final.csv"
+echo "Done: outputs_v4/${STUDENT_ID}_final.csv"
 grep -E "Tune Recall|Holdout Recall|Reranker: tune|Selected method" run_stage3.log || true
