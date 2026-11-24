@@ -9,7 +9,7 @@ import time
 
 import numpy as np
 from sklearn.feature_extraction.text import CountVectorizer, TfidfVectorizer
-from sklearn.linear_model import SGDClassifier
+from sklearn.linear_model import LogisticRegression, Ridge, SGDClassifier
 from sklearn.model_selection import KFold
 
 SEED = 42
@@ -222,13 +222,13 @@ def recall_at_10(predicted, gold):
 
 
 def tune_weights(pools, z, names, gold, start, grid=(0, 0.1, 0.25, 0.5, 0.75, 1, 1.5, 2, 3),
-                 rounds=3, log=print):
-    """Coordinate ascent on Recall@10 over per-channel weights."""
+                 rounds=3, log=print, tunable=None):
+    """Coordinate ascent on Recall@10 over per-channel weights (only `tunable` ones if given)."""
     weights = dict(start)
     best = recall_at_10(top_items(pools, weighted_scores(pools, z, names, weights)), gold)
     for r in range(rounds):
         improved = False
-        for name in names:
+        for name in (tunable or names):
             for value in grid:
                 trial = dict(weights, **{name: float(value)})
                 if not any(trial.values()):
@@ -240,6 +240,121 @@ def tune_weights(pools, z, names, gold, start, grid=(0, 0.1, 0.25, 0.5, 0.75, 1,
         if not improved:
             break
     return weights, best
+
+
+# ----------------------------------------------------------------------------- review metadata
+YEAR_MS = 365.25 * 86400 * 1000
+STAT_NAMES = ("year_mean", "year_median", "log_helpful_votes", "rating", "verified_share")
+
+
+def review_stats(review_lists):
+    """Per review group: mean and median review year, mean log(1 + helpful votes), mean rating,
+    share of verified purchases. Empty groups give NaN (ignored by the z-scores)."""
+    out = np.full((len(review_lists), len(STAT_NAMES)), np.nan)
+    for i, revs in enumerate(review_lists):
+        if not revs:
+            continue
+        years = np.array([float(r.get("timestamp") or 0) for r in revs]) / YEAR_MS + 1970
+        out[i] = (years.mean(), np.median(years),
+                  np.mean(np.log1p([float(r.get("helpful_vote") or 0) for r in revs])),
+                  np.mean([float(r.get("rating") or 0) for r in revs]),
+                  np.mean([float(bool(r.get("verified_purchase"))) for r in revs]))
+    return out
+
+
+class EraModel:
+    """When a product was on sale: product text -> mean year of its reviews (ridge regression on
+    word TF-IDF), learned from labelled products. Labelled products get out-of-fold predictions
+    so that they look like unseen products (as in CategoryModel). Channel score:
+    -|predicted year of the product - mean review year of the query|."""
+
+    def __init__(self, alpha=3.0, folds=5, max_features=300_000):
+        self.alpha, self.folds, self.max_features = alpha, folds, max_features
+
+    def fit(self, item_texts, items, years):
+        items, years = np.asarray(items, dtype=np.int64), np.asarray(years, dtype=np.float64)
+        try:
+            X = TfidfVectorizer(min_df=3, ngram_range=(1, 2), max_features=self.max_features,
+                                sublinear_tf=True, dtype=np.float32).fit_transform(item_texts)
+        except ValueError:  # tiny test catalogs
+            X = TfidfVectorizer(sublinear_tf=True, dtype=np.float32).fit_transform(item_texts)
+        pred = Ridge(alpha=self.alpha).fit(X[items], years).predict(X)
+        if len(items) >= 2 * self.folds:
+            for a, b in KFold(self.folds, shuffle=True, random_state=SEED).split(items):
+                pred[items[b]] = Ridge(alpha=self.alpha).fit(X[items[a]], years[a]).predict(X[items[b]])
+        self.pred = pred
+        return self
+
+    def scores(self, query_years):
+        return (-np.abs(self.pred[None, :] - np.asarray(query_years, dtype=np.float64)[:, None])).astype(np.float32)
+
+
+class SeenMatch:
+    """For products whose own reviews are known (training products): how well those reviews match
+    the query's reviews in time, helpful votes, rating and verified share. A logistic regression on
+    |differences| of review_stats, fitted on training queries: 3 of a query's reviews against its
+    other 2 (same product) or against those of a random product of the same category."""
+
+    def fit(self, review_lists, categories, split=3, seed=SEED):
+        rng = np.random.default_rng(seed)
+        q = review_stats([r[:split] for r in review_lists])
+        k = review_stats([r[split:] for r in review_lists])
+        by = {}
+        for i, c in enumerate(categories):
+            by.setdefault(c, []).append(i)
+        pos, neg = [], []
+        for i, c in enumerate(categories):
+            peers = [j for j in by[c] if j != i]
+            if peers:
+                j = peers[rng.integers(len(peers))]
+                pos.append(np.abs(q[i] - k[i]))
+                neg.append(np.abs(q[i] - k[j]))
+        X = np.nan_to_num(np.array(pos + neg))
+        y = np.r_[np.ones(len(pos)), np.zeros(len(neg))]
+        model = LogisticRegression(max_iter=2000).fit(X, y)
+        self.coef = model.coef_[0]
+        self.pair_accuracy = float(model.score(X, y))
+        return self
+
+    def scores(self, query_stats, known_items, known_stats, n_products):
+        out = np.full((len(query_stats), n_products), np.nan, dtype=np.float32)
+        out[:, known_items] = np.abs(query_stats[:, None, :] - known_stats[None, :, :]) @ self.coef
+        return out
+
+
+def append_channel(pools, z, score_fn, block=64):
+    """Add a channel to existing pools: z-score score_fn(start, stop) (rows, n_products) over the
+    catalog per query and keep the values of the pool items. Adds no candidates."""
+    col = np.zeros(pools.shape, dtype=np.float16)
+    for start in range(0, len(pools), block):
+        stop = min(start + block, len(pools))
+        zz = zscore_rows(score_fn(start, stop))
+        p = pools[start:stop]
+        col[start:stop] = np.where(p >= 0, np.take_along_axis(zz, np.maximum(p, 0), axis=1), 0.0)
+    return np.concatenate([z, col[..., None]], axis=2)
+
+
+def candidate_columns(pools, z, items):
+    """Channel z-scores (n, k, C) of candidate items (n, k) taken from the pools (0 if absent)."""
+    out = np.zeros(items.shape + (z.shape[2],), dtype=np.float32)
+    for r in range(len(items)):
+        n_valid = int((pools[r] >= 0).sum())
+        row = pools[r, :n_valid]  # np.unique output: sorted, padding (-1) after it
+        if n_valid == 0:
+            continue
+        pos = np.clip(np.searchsorted(row, items[r]), 0, n_valid - 1)
+        ok = (items[r] >= 0) & (row[pos] == items[r])
+        out[r, ok] = z[r, pos[ok]]
+    return out
+
+
+def stage_features(items, first_stage, pools, z, rerank_scores_list):
+    """Final-stage features over each query's candidates, each z-scored over the candidates:
+    [fused first-stage score, every pool channel..., every reranker...]. Padding -> 0."""
+    valid = items >= 0
+    cols = [first_stage] + list(np.moveaxis(candidate_columns(pools, z, items), 2, 0)) + list(rerank_scores_list)
+    feats = np.stack([zscore_valid(c, valid) for c in cols], axis=2)
+    return np.where(valid[..., None], feats, 0.0).astype(np.float32)
 
 
 # ----------------------------------------------------------------------------- assignment
