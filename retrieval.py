@@ -24,10 +24,10 @@ from torch.nn import functional as F
 from transformers import (AutoModel, AutoModelForSequenceClassification, AutoTokenizer,
                           get_linear_schedule_with_warmup)
 
-from ranking import (STAT_NAMES, CategoryModel, EraModel, LexicalIndex, SeenMatch, append_channel,
+from ranking import (STAT_NAMES, CategoryModel, EraModel, LexicalIndex, SeenMatch, StageModel, append_channel,
                      build_pools, combine_rerank, dual_softmax, gold_ranks, metadata, mine_negatives,
                      rank_report, recall_at_10, review_stats, reviews, rrf_scores, stage_features,
-                     top_candidates, top_items, tune_lambda, tune_weights, weighted_scores)
+                     stage_matrix, top_candidates, top_items, tune_lambda, tune_weights, weighted_scores)
 
 SEED = 42
 # Training-data provenance (Honor Code: no models fine-tuned on Amazon product data)
@@ -174,6 +174,27 @@ def mine_model_negatives(queries, docs, gold, device, skip=2, depth=30):
 
 
 # ----------------------------------------------------------------------------- training
+@torch.inference_mode()
+def knn_years(docs, items, years, device, k=20, temperature=0.05, block=4096):
+    """Second era estimate: softmax-weighted mean review year of the k labelled products most
+    similar to each product in the bi-encoder's product space (a product never counts itself)."""
+    lab = docs[items].to(device).float()
+    yrs = torch.tensor(np.asarray(years, dtype=np.float32), device=device)
+    pos = np.full(len(docs), -1)
+    pos[items] = np.arange(len(items))
+    out = np.empty(len(docs))
+    for start in range(0, len(docs), block):
+        stop = min(start + block, len(docs))
+        sims = docs[start:stop].to(device).float() @ lab.T
+        rows = np.nonzero(pos[start:stop] >= 0)[0]
+        if len(rows):
+            sims[torch.as_tensor(rows, device=device), torch.as_tensor(pos[start:stop][rows], device=device)] = -float("inf")
+        top = sims.topk(min(k, lab.shape[0] - 1), dim=1)
+        w = torch.softmax(top.values / temperature, dim=1)
+        out[start:stop] = (w * yrs[top.indices]).sum(dim=1).cpu().numpy()
+    return out
+
+
 def train_epoch(model, tokenizer, query_tokens, product_tokens, gold, negatives,
                 optimizer, args, device, rng, epoch, scheduler=None):
     model.train()
@@ -343,13 +364,22 @@ def rerank_scores(reranker, queries, products, items, batch=256, label="", cache
     for c_start in range(0, len(items), chunk):
         c_stop = min(c_start + chunk, len(items))
         saved = cache / f"{c_start:06d}_{c_stop:06d}.npz" if cache is not None else None
+        need = items[c_start:c_stop] >= 0
         if saved is not None and saved.exists():
             part = np.load(saved)
-            if np.array_equal(part["items"], items[c_start:c_stop]):
-                out[c_start:c_stop] = part["scores"]
+            if part["items"].shape == need.shape:  # reuse every (query, product) pair scored before
+                old_items, old_scores = part["items"], part["scores"]
+                for r in range(len(need)):
+                    hit = np.isin(items[c_start + r], old_items[r]) & need[r]
+                    if hit.any():
+                        lookup_row = dict(zip(old_items[r].tolist(), old_scores[r].tolist()))
+                        cols_hit = np.nonzero(hit)[0]
+                        out[c_start + r, cols_hit] = [lookup_row[x] for x in items[c_start + r, cols_hit]]
+                        need[r, cols_hit] = False
+            if not need.any():
                 done += int((items[c_start:c_stop] >= 0).sum())
                 continue
-        rows, cols = np.nonzero(items[c_start:c_stop] >= 0)
+        rows, cols = np.nonzero(need)
         rows = rows + c_start
         lengths = np.array([len(queries[r]) + len(products[items[r, c]]) for r, c in zip(rows, cols)])
         order = np.argsort(lengths, kind="stable")
@@ -357,7 +387,7 @@ def rerank_scores(reranker, queries, products, items, batch=256, label="", cache
         for start in range(0, len(rows), batch):
             r, c = rows[start:start + batch], cols[start:start + batch]
             out[r, c] = reranker.logits([queries[i] for i in r], [products[i] for i in items[r, c]]).cpu().numpy()
-        done += len(rows)
+        done += int((items[c_start:c_stop] >= 0).sum())
         if saved is not None:
             np.savez(saved, items=items[c_start:c_stop], scores=out[c_start:c_stop])
         log(f"Reranking {label}: {done}/{total} pairs ({time.time() - began:.0f}s)")
@@ -650,6 +680,12 @@ def run(args):
         z_tune = append_channel(pools_tune, z_tune, lambda s, e: era.scores(stats[1][s:e, 0]))
         z_hold = append_channel(pools_hold, z_hold, lambda s, e: era.scores(stats[2][s:e, 0]))
         names_v.append("era")
+        era_knn = None
+        if args.era_knn:
+            era_knn = EraModel()
+            era_knn.pred = knn_years(val_docs, gold_fit, stats[0][:, 0], device)
+            log(f"Era from similar products: mean absolute error on tune gold products "
+                f"{np.mean(np.abs(era_knn.pred[gold_tune] - stats[1][:, 0])):.2f} years (final stage only)")
         seen_model = SeenMatch().fit([row["reviews"] for row in fit], [row["category_path"] for row in fit])
         log(f"Seen-product match: pair accuracy {seen_model.pair_accuracy:.3f}, coefficients "
             + json.dumps(dict(zip(STAT_NAMES, np.round(seen_model.coef, 3).tolist()))))
@@ -714,7 +750,7 @@ def run(args):
             proxy[label] = px
         del base_model
         names_px = names + (["neighbor"] if args.neighbor else [])
-        names_px_all = names_px + (["era", "meta_seen"] if args.meta else [])
+        names_px_all = names_px + (["era", "meta_seen"] if args.meta else []) + (["era_knn"] if args.era_knn else [])
         for label, px in proxy.items():
             neighbor_fn = None
             if args.neighbor:
@@ -738,6 +774,8 @@ def run(args):
                 px["z"] = append_channel(px["pools"], px["z"], lambda s, e: era.scores(st[s:e, 0]))
                 px["z"] = append_channel(px["pools"], px["z"],
                                          lambda s, e: seen_model.scores(st[s:e], ki, ks, len(item_ids)))
+                if args.era_knn:
+                    px["z"] = append_channel(px["pools"], px["z"], lambda s, e: era_knn.scores(st[s:e, 0]))
             for key in ("base_q", "val_q", "known_q"):
                 px.pop(key, None)
             if args.neighbor:
@@ -776,7 +814,7 @@ def run(args):
             f"{seen_info['fused_tune_proxy']['on']:.4f}; proxy holdout {hp['off']:.4f} -> {hp['on']:.4f} "
             f"(seen gold {hp['seen_off']:.4f} -> {hp['seen_on']:.4f}, unseen gold {hp['unseen_off']:.4f} -> {hp['unseen_on']:.4f})")
 
-    reranker, rerank_info, extra = None, {}, None
+    reranker, rerank_info, extra, stage_gbdt = None, {}, None, None
     stage_weights, stage_seen = None, {n: 0.0 for n in seen_names}
     if args.rerank:
         def make_reranker(source):
@@ -852,12 +890,17 @@ def run(args):
                 ces_hold.append(rerank_scores(extra, extra_queries[2], extra_products, hold_items,
                                               label="holdout (2nd)", cache=ce_cache("holdout", args.rerank_extra)))
                 rr_names.append("rerank2")
+            stage_names, z_tune_s, z_hold_s = list(names_v), z_tune, z_hold
+            if args.era_knn:  # final stage only: the candidates stay those of the fused ranking
+                z_tune_s = append_channel(pools_tune, z_tune_s, lambda s, e: era_knn.scores(stats[1][s:e, 0]))
+                z_hold_s = append_channel(pools_hold, z_hold_s, lambda s, e: era_knn.scores(stats[2][s:e, 0]))
+                stage_names.append("era_knn")
             if args.rerank_weights or extra is not None:
                 # Final stage with every channel (and every reranker) weighted, tuned on tune. It
                 # starts from the lambda combination, so it is kept only if it gains clearly on tune.
-                feat_names = ["fused"] + names_v + rr_names
-                F_tune = stage_features(tune_items, tune_first, pools_tune, z_tune, ces_tune)
-                F_hold = stage_features(hold_items, hold_first, pools_hold, z_hold, ces_hold)
+                feat_names = ["fused"] + stage_names + rr_names
+                F_tune = stage_features(tune_items, tune_first, pools_tune, z_tune_s, ces_tune)
+                F_hold = stage_features(hold_items, hold_first, pools_hold, z_hold_s, ces_hold)
                 log("Tuning final-stage weights on the tune split...")
                 w_stage, score = tune_weights(tune_items, F_tune, feat_names, gold_tune, stage_weights, log=log)
                 tune_scores["rerank_w"] = score
@@ -910,6 +953,81 @@ def run(args):
                 log(f"Training-product channels {stage_seen} (final stage, with reranker): proxy tune {off_t:.4f} -> "
                     f"{seen_info['stage_tune_proxy']['on']:.4f}; proxy holdout {hp['off']:.4f} -> {hp['on']:.4f} "
                     f"(seen gold {hp['seen_off']:.4f} -> {hp['seen_on']:.4f}, unseen gold {hp['unseen_off']:.4f} -> {hp['unseen_on']:.4f})")
+
+                if args.stage_model == "gbdt" and args.meta:
+                    # Learned final stage. Test mixes two cases, so it is trained and judged on both:
+                    # real tune/holdout queries (5 reviews, gold never a training product, meta_seen
+                    # against fit products) and the proxy queries whose gold has known reviews.
+                    # Objective J = (1 - seen_fraction) * R@10(real) + seen_fraction * R@10(proxy seen).
+                    sf = args.seen_fraction
+                    names_g = ["fused"] + stage_names + ["meta_seen"] + rr_names
+                    real = {}
+                    for label, pools_s, z_s, it, first_s, gold_s, st_s, ces_s in (
+                            ("tune", pools_tune, z_tune_s, tune_items, tune_first, gold_tune, stats[1], ces_tune),
+                            ("holdout", pools_hold, z_hold_s, hold_items, hold_first, gold_hold, stats[2], ces_hold)):
+                        z_g = append_channel(pools_s, z_s, lambda s, e, st=st_s: seen_model.scores(
+                            st[s:e], gold_fit, stats[0], len(item_ids)))
+                        F_g = stage_features(it, first_s, pools_s, z_g, ces_s)
+                        real[label] = {"F": F_g, "items": it, "gold": gold_s,
+                                       "X": stage_matrix(F_g, names_g, it, gold_fit)}
+                    seenp = {}
+                    for label, px in proxy.items():
+                        s_ = px["seen"]
+                        X = stage_matrix(px["F"], px["feat_names"], px["items"],
+                                         np.concatenate([gold_fit, px["known_items"]]))
+                        seenp[label] = {"F": px["F"][s_], "items": px["items"][s_], "gold": px["gold"][s_],
+                                        "X": X[s_], "rows": np.nonzero(s_)[0]}
+                    linear_w = dict(stage_weights, **stage_seen)
+
+                    def recall_of(part, scores):
+                        return recall_at_10(top_items(part["items"], scores), part["gold"])
+
+                    def linear_J(label):
+                        r = recall_of(real[label], weighted_scores(real[label]["items"], real[label]["F"], names_g, linear_w))
+                        s2 = recall_of(seenp[label], weighted_scores(seenp[label]["items"], seenp[label]["F"],
+                                                                     proxy[label]["feat_names"], linear_w))
+                        return (1 - sf) * r + sf * s2, r, s2
+
+                    log("Learned final stage: 5-fold cross-validation on tune...")
+                    fold = np.random.default_rng(SEED).permutation(len(gold_tune)) % 5
+                    rt, sp = real["tune"], seenp["tune"]
+                    oof_r = np.full(rt["items"].shape, -np.inf, dtype=np.float32)
+                    oof_s = np.full(sp["items"].shape, -np.inf, dtype=np.float32)
+                    for f in range(5):
+                        tr, ts = fold != f, fold[sp["rows"]] != f
+                        m = StageModel().fit([(rt["X"][tr], rt["items"][tr], rt["gold"][tr], 1 - sf),
+                                              (sp["X"][ts], sp["items"][ts], sp["gold"][ts], sf)])
+                        oof_r[~tr] = m.scores(rt["X"][~tr], rt["items"][~tr])
+                        oof_s[~ts] = m.scores(sp["X"][~ts], sp["items"][~ts])
+                    g_r, g_s = recall_of(rt, oof_r), recall_of(sp, oof_s)
+                    g_tune = (1 - sf) * g_r + sf * g_s
+                    l_tune = linear_J("tune")
+                    stage_gbdt = StageModel().fit([(rt["X"], rt["items"], rt["gold"], 1 - sf),
+                                                   (sp["X"], sp["items"], sp["gold"], sf)])
+                    rh, sh = real["holdout"], seenp["holdout"]
+                    h_r = recall_of(rh, stage_gbdt.scores(rh["X"], rh["items"]))
+                    h_s = recall_of(sh, stage_gbdt.scores(sh["X"], sh["items"]))
+                    l_hold = linear_J("holdout")
+                    use_gbdt = g_tune >= l_tune[0] + args.rerank_weights_min_gain
+                    rerank_info["gbdt"] = {
+                        "tune_cv": {"J": g_tune, "real": g_r, "proxy_seen": g_s},
+                        "tune_linear": dict(zip(("J", "real", "proxy_seen"), l_tune)),
+                        "holdout": {"J": (1 - sf) * h_r + sf * h_s, "real": h_r, "proxy_seen": h_s},
+                        "holdout_linear": dict(zip(("J", "real", "proxy_seen"), l_hold)), "used": bool(use_gbdt)}
+                    log(f"Learned final stage J (= {1 - sf:.2f} x real + {sf:.2f} x proxy seen): "
+                        f"tune(CV) {g_tune:.4f} [real {g_r:.4f}, seen {g_s:.4f}] vs linear {l_tune[0]:.4f} "
+                        f"[real {l_tune[1]:.4f}, seen {l_tune[2]:.4f}]; holdout {(1 - sf) * h_r + sf * h_s:.4f} "
+                        f"[real {h_r:.4f}, seen {h_s:.4f}] vs linear {l_hold[0]:.4f} [real {l_hold[1]:.4f}, "
+                        f"seen {l_hold[2]:.4f}] -> {'used' if use_gbdt else 'not used'}")
+                    if use_gbdt:
+                        log("Refitting the learned final stage on tune + holdout...")
+                        stage_gbdt = StageModel().fit([(rt["X"], rt["items"], rt["gold"], (1 - sf) / 2),
+                                                       (sp["X"], sp["items"], sp["gold"], sf / 2),
+                                                       (rh["X"], rh["items"], rh["gold"], (1 - sf) / 2),
+                                                       (sh["X"], sh["items"], sh["gold"], sf / 2)])
+                    else:
+                        stage_gbdt = None
+                    del real, seenp
         else:
             log("Reranker never beat the fused ranking on tune: not used.")
             del reranker
@@ -1040,6 +1158,10 @@ def run(args):
         z = append_channel(pools, z, lambda s, e: era.scores(stats[3][s:e, 0]))
         z = append_channel(pools, z, lambda s, e: seen_model.scores(stats[3][s:e], gold_all, stats_lab, n_products))
         names_test_all += ["era", "meta_seen"]
+        if args.era_knn:
+            era_knn.pred = knn_years(final_docs, gold_all, stats_lab[:, 0], device)
+            z = append_channel(pools, z, lambda s, e: era_knn.scores(stats[3][s:e, 0]))
+            names_test_all.append("era_knn")
     weights_test = dict(weights, **seen_weights)  # fused ranking (used when there is no reranker)
     log(f"Test fusion weights: {weights_test}")
     preds = method_predictions(pools, z, names_test_all, weights_test)
@@ -1066,6 +1188,9 @@ def run(args):
         if selected.startswith("rerank") and any(stage_seen.values()):
             selected = selected + "_seen"
             preds[selected] = top_items(items, weighted_scores(items, F, feat_names, dict(stage_weights, **stage_seen)))
+        if stage_gbdt is not None:
+            preds["stage_gbdt"] = top_items(items, stage_gbdt.scores(stage_matrix(F, feat_names, items, gold_all), items))
+            selected = "stage_gbdt"
         share = np.isin(preds[selected][:, 0], gold_all).mean() if selected in preds else float("nan")
         log(f"Final ranking ({selected}): {share:.1%} of top-1 picks are training products")
     for name, rankings in preds.items():
@@ -1145,6 +1270,10 @@ def main():
                         help="Review-metadata channels: era (product text -> review years) for every product "
                              "and meta_seen (time, helpful votes, rating, verified vs the known reviews) "
                              "for training products, the latter tuned on the proxy split.")
+    parser.add_argument("--era-knn", action="store_true",
+                        help="Second era estimate from similar labelled products (final stage only; needs --meta).")
+    parser.add_argument("--stage-model", choices=("linear", "gbdt"), default="linear",
+                        help="gbdt: learned final stage (trees) judged on real + proxy-seen queries.")
     parser.add_argument("--rerank-weights", action="store_true",
                         help="Tune a weight per channel and reranker in the final stage (not only lambda).")
     parser.add_argument("--rerank-weights-min-gain", type=float, default=0.005,
@@ -1189,6 +1318,8 @@ def main():
         parser.error("Reranker input is limited to 512 tokens (query + product + 3).")
     if args.rerank_bf16 and (args.rerank_epochs > 0 or args.rerank_full):
         parser.error("--rerank-bf16 is for scoring only (use --rerank-epochs 0 without --rerank-full).")
+    if (args.era_knn or args.stage_model == "gbdt") and not args.meta:
+        parser.error("--era-knn and --stage-model gbdt need --meta.")
     if args.rerank_test_model and args.rerank_full:
         parser.error("--rerank-test-model replaces --rerank-full: use one of them.")
     if args.rerank_epochs < 0 or not 0 <= args.seen_fraction <= 1:

@@ -357,6 +357,69 @@ def stage_features(items, first_stage, pools, z, rerank_scores_list):
     return np.where(valid[..., None], feats, 0.0).astype(np.float32)
 
 
+STAGE_BASE = ("fused", "bm25", "character", "pretrained", "finetuned", "category", "era", "era_knn",
+              "meta_seen", "rerank", "rerank2")
+
+
+def stage_matrix(F, feat_names, items, known_items):
+    """Per-candidate features (n, k, d) for the learned final stage: the z-scored stage features
+    (missing ones -> 0), whether the candidate is a training product, the reranker rank within the
+    query, and query context: the best meta_seen among training-product candidates, the
+    candidate's gap to it, whether any candidate is a training product, the reranker's top-1 margin."""
+    n, k = items.shape
+    valid = items >= 0
+    zero = np.zeros((n, k), dtype=np.float32)
+    get = lambda name: F[..., feat_names.index(name)] if name in feat_names else zero
+    known = np.isin(items, known_items) & valid
+    rr = np.where(valid, get("rerank"), -np.inf)
+    rank = np.argsort(np.argsort(-rr, axis=1, kind="stable"), axis=1) / max(k - 1, 1)
+    meta = np.where(known, get("meta_seen"), -np.inf)
+    best = meta.max(axis=1, keepdims=True)
+    best = np.where(np.isfinite(best), best, 0.0)
+    gap = np.where(known, get("meta_seen") - best, -5.0)
+    top2 = -np.sort(-rr, axis=1)[:, :2] if k >= 2 else np.zeros((n, 2))
+    margin = np.where(np.isfinite(top2).all(axis=1, keepdims=True), top2[:, :1] - top2[:, 1:2], 0.0)
+    cols = [get(name) for name in STAGE_BASE] + [
+        known.astype(np.float32), rank, np.broadcast_to(best, (n, k)), gap,
+        np.broadcast_to(known.any(axis=1, keepdims=True), (n, k)).astype(np.float32),
+        np.broadcast_to(margin, (n, k))]
+    return np.stack(cols, axis=2).astype(np.float32)
+
+
+class StageModel:
+    """Learned final stage: gradient-boosted trees on stage_matrix features, trained pointwise
+    (gold or not) with each query part weighted by its share of test queries."""
+
+    def __init__(self, seed=SEED):
+        self.seed = seed
+
+    def fit(self, parts):
+        """parts: list of (X (n, k, d), items (n, k), gold (n,), share of test queries)."""
+        from sklearn.ensemble import HistGradientBoostingClassifier
+        Xs, ys, ws = [], [], []
+        for X, items, gold, share in parts:
+            valid = items >= 0
+            if not valid.any():
+                continue
+            per_query = share / len(items) / np.maximum(valid.sum(axis=1, keepdims=True), 1)
+            Xs.append(X[valid])
+            ys.append((items == np.asarray(gold)[:, None])[valid])
+            ws.append(np.broadcast_to(per_query, items.shape)[valid])
+        w = np.concatenate(ws)
+        self.model = HistGradientBoostingClassifier(
+            max_iter=300, learning_rate=0.05, max_leaf_nodes=31, min_samples_leaf=50,
+            l2_regularization=1.0, random_state=self.seed)
+        self.model.fit(np.concatenate(Xs), np.concatenate(ys), sample_weight=w / w.mean())
+        return self
+
+    def scores(self, X, items):
+        valid = items >= 0
+        out = np.full(items.shape, -np.inf, dtype=np.float32)
+        if valid.any():
+            out[valid] = self.model.decision_function(X[valid])
+        return out
+
+
 # ----------------------------------------------------------------------------- assignment
 def dual_softmax(pools, scores, n_products, tau=1.0, alpha=1.0):
     """Combine log P(product | query) with log P(query | product) across all queries.
