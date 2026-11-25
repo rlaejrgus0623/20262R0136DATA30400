@@ -24,7 +24,8 @@ from torch.nn import functional as F
 from transformers import (AutoModel, AutoModelForSequenceClassification, AutoTokenizer,
                           get_linear_schedule_with_warmup)
 
-from ranking import (STAT_NAMES, CategoryModel, EraModel, LexicalIndex, SeenMatch, StageModel, append_channel,
+from ranking import (META_COMPONENTS, STAT_NAMES, CategoryModel, EraModel, LexicalIndex, SeenMatch, StageModel,
+                     append_channel, pool_values, query_context, union_candidates,
                      build_pools, combine_rerank, dual_softmax, gold_ranks, metadata, mine_negatives,
                      rank_report, recall_at_10, review_stats, reviews, rrf_scores, stage_features,
                      stage_matrix, top_candidates, top_items, tune_lambda, tune_weights, weighted_scores)
@@ -367,7 +368,7 @@ def rerank_scores(reranker, queries, products, items, batch=256, label="", cache
         need = items[c_start:c_stop] >= 0
         if saved is not None and saved.exists():
             part = np.load(saved)
-            if part["items"].shape == need.shape:  # reuse every (query, product) pair scored before
+            if part["items"].shape[0] == need.shape[0]:  # reuse every (query, product) pair scored before
                 old_items, old_scores = part["items"], part["scores"]
                 for r in range(len(need)):
                     hit = np.isin(items[c_start + r], old_items[r]) & need[r]
@@ -937,7 +938,8 @@ def run(args):
                         rq2 = budget_tokens(extra.tokenizer, px["groups"], args.rerank_query_length)
                         ces.append(rerank_scores(extra, rq2, extra_products, items_px, label=f"proxy {label} (2nd)",
                                                  cache=ce_cache(f"proxy_{label}", args.rerank_extra)))
-                    px["items"], px["F"] = items_px, stage_features(items_px, first_px, px["pools"], px["z"], ces)
+                    px["items"], px["first"], px["ces"] = items_px, first_px, ces
+                    px["F"] = stage_features(items_px, first_px, px["pools"], px["z"], ces)
                     px["feat_names"] = ["fused"] + names_px_all + rr_names
                 off_s = dict(stage_weights, **{n: 0.0 for n in seen_names})
                 tuned_s, _ = tune_weights(proxy["tune"]["items"], proxy["tune"]["F"], proxy["tune"]["feat_names"],
@@ -956,78 +958,127 @@ def run(args):
 
                 if args.stage_model == "gbdt" and args.meta:
                     # Learned final stage. Test mixes two cases, so it is trained and judged on both:
-                    # real tune/holdout queries (5 reviews, gold never a training product, meta_seen
-                    # against fit products) and the proxy queries whose gold has known reviews.
+                    # real tune/holdout queries (5 reviews, gold never a training product, review
+                    # statistics matched against fit products) and proxy queries (3 reviews) whose gold
+                    # has 2 known reviews -- every proxy query is used this way here, since candidates
+                    # and reranker scores do not depend on which golds are "known".
                     # Objective J = (1 - seen_fraction) * R@10(real) + seen_fraction * R@10(proxy seen).
-                    sf = args.seen_fraction
-                    names_g = ["fused"] + stage_names + ["meta_seen"] + rr_names
-                    real = {}
-                    for label, pools_s, z_s, it, first_s, gold_s, st_s, ces_s in (
-                            ("tune", pools_tune, z_tune_s, tune_items, tune_first, gold_tune, stats[1], ces_tune),
-                            ("holdout", pools_hold, z_hold_s, hold_items, hold_first, gold_hold, stats[2], ces_hold)):
-                        z_g = append_channel(pools_s, z_s, lambda s, e, st=st_s: seen_model.scores(
-                            st[s:e], gold_fit, stats[0], len(item_ids)))
-                        F_g = stage_features(it, first_s, pools_s, z_g, ces_s)
-                        real[label] = {"F": F_g, "items": it, "gold": gold_s,
-                                       "X": stage_matrix(F_g, names_g, it, gold_fit)}
-                    seenp = {}
-                    for label, px in proxy.items():
-                        s_ = px["seen"]
-                        X = stage_matrix(px["F"], px["feat_names"], px["items"],
-                                         np.concatenate([gold_fit, px["known_items"]]))
-                        seenp[label] = {"F": px["F"][s_], "items": px["items"][s_], "gold": px["gold"][s_],
-                                        "X": X[s_], "rows": np.nonzero(s_)[0]}
+                    sf, M = args.seen_fraction, args.seen_candidates
+                    meta_names = ["meta_seen"] + list(META_COMPONENTS)
+                    w_seen_fused = dict(weights, **seen_weights)
+                    q_ctx = [query_context([row["reviews"] for row in rows]) for rows in splits]
+
+                    def add_meta(pools_s, z_s, st_q, known_items, known_stats):
+                        z_s = append_channel(pools_s, z_s, lambda s, e: seen_model.scores(
+                            st_q[s:e], known_items, known_stats, len(item_ids)))
+                        for j in META_COMPONENTS.values():
+                            z_s = append_channel(pools_s, z_s, lambda s, e, j=j: SeenMatch.component_scores(
+                                st_q[s:e], known_items, known_stats, len(item_ids), j))
+                        return z_s
+
+                    def expand(pools_s, z_s, names_s, items_s):
+                        """Base candidates + the top M of the fused ranking with the training-product
+                        channels; first-stage score = the base fused score."""
+                        base = weighted_scores(pools_s, z_s, names_s, weights)
+                        if M > 0 and any(seen_weights.values()):
+                            more, _ = top_candidates(pools_s, weighted_scores(pools_s, z_s, names_s, w_seen_fused), M)
+                            items_s = union_candidates(items_s, more)
+                        return items_s, pool_values(pools_s, base, items_s)
+
+                    def score_all(q_main, q_extra, items_s, label):
+                        ces = [rerank_scores(reranker, q_main, rerank_products, items_s, label=label,
+                                             cache=ce_cache(label, args.rerank_model) if args.rerank_epochs == 0 else None)]
+                        if extra is not None:
+                            ces.append(rerank_scores(extra, q_extra, extra_products, items_s, label=label + " (2nd)",
+                                                     cache=ce_cache(label, args.rerank_extra)))
+                        return ces
+
+                    parts, lin = {}, {}
                     linear_w = dict(stage_weights, **stage_seen)
+                    for label, idx, pools_s, z_s, it, gold_s, ces_base, first_base in (
+                            ("tune", 1, pools_tune, z_tune_s, tune_items, gold_tune, ces_tune, tune_first),
+                            ("holdout", 2, pools_hold, z_hold_s, hold_items, gold_hold, ces_hold, hold_first)):
+                        z_g = add_meta(pools_s, z_s, stats[idx], gold_fit, stats[0])
+                        names_g = stage_names + meta_names
+                        fn = ["fused"] + names_g + rr_names
+                        F_lin = stage_features(it, first_base, pools_s, z_g, ces_base)
+                        lin[("real", label)] = recall_at_10(top_items(it, weighted_scores(it, F_lin, fn, linear_w)), gold_s)
+                        it_u, first_u = expand(pools_s, z_g, names_g, it)
+                        F = stage_features(it_u, first_u, pools_s, z_g,
+                                           score_all(rerank_queries[idx], extra_queries[idx] if extra else None, it_u, label))
+                        parts[("real", label)] = {"items": it_u, "gold": gold_s,
+                                                  "X": stage_matrix(F, fn, it_u, gold_fit, q_ctx[idx])}
+                    for label, px in proxy.items():
+                        idx = 1 if label == "tune" else 2
+                        rows = splits[idx]
+                        known = np.concatenate([gold_fit, px["gold"]])
+                        known_stats = np.concatenate([stats[0], review_stats([row["reviews"][3:] for row in rows])])
+                        keep = [i for i, n in enumerate(names_px_all) if n != "meta_seen"]
+                        names_p = [names_px_all[i] for i in keep] + meta_names
+                        z_p = add_meta(px["pools"], px["z"][..., keep], px["stats"], known, known_stats)
+                        fn = ["fused"] + names_p + rr_names
+                        F_lin = stage_features(px["items"], px["first"], px["pools"], z_p, px["ces"])
+                        lin[("seen", label)] = recall_at_10(
+                            top_items(px["items"], weighted_scores(px["items"], F_lin, fn, linear_w)), px["gold"])
+                        it_u, first_u = expand(px["pools"], z_p, names_p, px["items"])
+                        rq = budget_tokens(reranker.tokenizer, px["groups"], args.rerank_query_length)
+                        rq2 = budget_tokens(extra.tokenizer, px["groups"], args.rerank_query_length) if extra else None
+                        F = stage_features(it_u, first_u, px["pools"], z_p, score_all(rq, rq2, it_u, f"proxy_{label}"))
+                        parts[("seen", label)] = {"items": it_u, "gold": px["gold"], "X": stage_matrix(
+                            F, fn, it_u, known, query_context([row["reviews"][:3] for row in rows]))}
+                    for key, part in parts.items():
+                        part["recall_ceiling"] = float(np.mean((part["items"] == part["gold"][:, None]).any(1)))
+                    log("Gold within the final-stage candidates: " + ", ".join(
+                        f"{a} {b} {p['recall_ceiling']:.4f}" for (a, b), p in parts.items()))
 
-                    def recall_of(part, scores):
-                        return recall_at_10(top_items(part["items"], scores), part["gold"])
+                    def J(r_real, r_seen):
+                        return (1 - sf) * r_real + sf * r_seen
 
-                    def linear_J(label):
-                        r = recall_of(real[label], weighted_scores(real[label]["items"], real[label]["F"], names_g, linear_w))
-                        s2 = recall_of(seenp[label], weighted_scores(seenp[label]["items"], seenp[label]["F"],
-                                                                     proxy[label]["feat_names"], linear_w))
-                        return (1 - sf) * r + sf * s2, r, s2
+                    def part_recall(part, model, mask=None):
+                        sel = slice(None) if mask is None else mask
+                        return recall_at_10(top_items(part["items"][sel], model.scores(part["X"][sel], part["items"][sel])),
+                                            part["gold"][sel])
 
                     log("Learned final stage: 5-fold cross-validation on tune...")
                     fold = np.random.default_rng(SEED).permutation(len(gold_tune)) % 5
-                    rt, sp = real["tune"], seenp["tune"]
+                    rt, st_ = parts[("real", "tune")], parts[("seen", "tune")]
                     oof_r = np.full(rt["items"].shape, -np.inf, dtype=np.float32)
-                    oof_s = np.full(sp["items"].shape, -np.inf, dtype=np.float32)
+                    oof_s = np.full(st_["items"].shape, -np.inf, dtype=np.float32)
                     for f in range(5):
-                        tr, ts = fold != f, fold[sp["rows"]] != f
+                        tr = fold != f
                         m = StageModel().fit([(rt["X"][tr], rt["items"][tr], rt["gold"][tr], 1 - sf),
-                                              (sp["X"][ts], sp["items"][ts], sp["gold"][ts], sf)])
+                                              (st_["X"][tr], st_["items"][tr], st_["gold"][tr], sf)])
                         oof_r[~tr] = m.scores(rt["X"][~tr], rt["items"][~tr])
-                        oof_s[~ts] = m.scores(sp["X"][~ts], sp["items"][~ts])
-                    g_r, g_s = recall_of(rt, oof_r), recall_of(sp, oof_s)
-                    g_tune = (1 - sf) * g_r + sf * g_s
-                    l_tune = linear_J("tune")
+                        oof_s[~tr] = m.scores(st_["X"][~tr], st_["items"][~tr])
+                    g_r = recall_at_10(top_items(rt["items"], oof_r), rt["gold"])
+                    g_s = recall_at_10(top_items(st_["items"], oof_s), st_["gold"])
                     stage_gbdt = StageModel().fit([(rt["X"], rt["items"], rt["gold"], 1 - sf),
-                                                   (sp["X"], sp["items"], sp["gold"], sf)])
-                    rh, sh = real["holdout"], seenp["holdout"]
-                    h_r = recall_of(rh, stage_gbdt.scores(rh["X"], rh["items"]))
-                    h_s = recall_of(sh, stage_gbdt.scores(sh["X"], sh["items"]))
-                    l_hold = linear_J("holdout")
-                    use_gbdt = g_tune >= l_tune[0] + args.rerank_weights_min_gain
+                                                   (st_["X"], st_["items"], st_["gold"], sf)])
+                    rh, sh = parts[("real", "holdout")], parts[("seen", "holdout")]
+                    h_r, h_s = part_recall(rh, stage_gbdt), part_recall(sh, stage_gbdt)
+                    l_t = (lin[("real", "tune")], lin[("seen", "tune")])
+                    l_h = (lin[("real", "holdout")], lin[("seen", "holdout")])
+                    use_gbdt = J(g_r, g_s) >= J(*l_t) + args.rerank_weights_min_gain
                     rerank_info["gbdt"] = {
-                        "tune_cv": {"J": g_tune, "real": g_r, "proxy_seen": g_s},
-                        "tune_linear": dict(zip(("J", "real", "proxy_seen"), l_tune)),
-                        "holdout": {"J": (1 - sf) * h_r + sf * h_s, "real": h_r, "proxy_seen": h_s},
-                        "holdout_linear": dict(zip(("J", "real", "proxy_seen"), l_hold)), "used": bool(use_gbdt)}
-                    log(f"Learned final stage J (= {1 - sf:.2f} x real + {sf:.2f} x proxy seen): "
-                        f"tune(CV) {g_tune:.4f} [real {g_r:.4f}, seen {g_s:.4f}] vs linear {l_tune[0]:.4f} "
-                        f"[real {l_tune[1]:.4f}, seen {l_tune[2]:.4f}]; holdout {(1 - sf) * h_r + sf * h_s:.4f} "
-                        f"[real {h_r:.4f}, seen {h_s:.4f}] vs linear {l_hold[0]:.4f} [real {l_hold[1]:.4f}, "
-                        f"seen {l_hold[2]:.4f}] -> {'used' if use_gbdt else 'not used'}")
+                        "seen_candidates": M,
+                        "tune_cv": {"J": J(g_r, g_s), "real": g_r, "proxy_seen": g_s},
+                        "tune_linear": {"J": J(*l_t), "real": l_t[0], "proxy_seen": l_t[1]},
+                        "holdout": {"J": J(h_r, h_s), "real": h_r, "proxy_seen": h_s},
+                        "holdout_linear": {"J": J(*l_h), "real": l_h[0], "proxy_seen": l_h[1]},
+                        "recall_ceiling": {f"{a}_{b}": p["recall_ceiling"] for (a, b), p in parts.items()},
+                        "used": bool(use_gbdt)}
+                    log(f"Learned final stage J (= {1 - sf:.2f} x real + {sf:.2f} x proxy seen, all proxy queries seen): "
+                        f"tune(CV) {J(g_r, g_s):.4f} [real {g_r:.4f}, seen {g_s:.4f}] vs linear {J(*l_t):.4f} "
+                        f"[real {l_t[0]:.4f}, seen {l_t[1]:.4f}]; holdout {J(h_r, h_s):.4f} [real {h_r:.4f}, "
+                        f"seen {h_s:.4f}] vs linear {J(*l_h):.4f} [real {l_h[0]:.4f}, seen {l_h[1]:.4f}] -> "
+                        f"{'used' if use_gbdt else 'not used'}")
                     if use_gbdt:
                         log("Refitting the learned final stage on tune + holdout...")
-                        stage_gbdt = StageModel().fit([(rt["X"], rt["items"], rt["gold"], (1 - sf) / 2),
-                                                       (sp["X"], sp["items"], sp["gold"], sf / 2),
-                                                       (rh["X"], rh["items"], rh["gold"], (1 - sf) / 2),
-                                                       (sh["X"], sh["items"], sh["gold"], sf / 2)])
+                        stage_gbdt = StageModel().fit([(p["X"], p["items"], p["gold"], (1 - sf if a == "real" else sf) / 2)
+                                                       for (a, b), p in parts.items()])
                     else:
                         stage_gbdt = None
-                    del real, seenp
+                    del parts
         else:
             log("Reranker never beat the fused ranking on tune: not used.")
             del reranker
@@ -1189,7 +1240,27 @@ def run(args):
             selected = selected + "_seen"
             preds[selected] = top_items(items, weighted_scores(items, F, feat_names, dict(stage_weights, **stage_seen)))
         if stage_gbdt is not None:
-            preds["stage_gbdt"] = top_items(items, stage_gbdt.scores(stage_matrix(F, feat_names, items, gold_all), items))
+            names_g = list(names_test_all)
+            for comp, j in META_COMPONENTS.items():
+                z = append_channel(pools, z, lambda s, e, j=j: SeenMatch.component_scores(
+                    stats[3][s:e], gold_all, stats_lab, n_products, j))
+                names_g.append(comp)
+            M = args.seen_candidates
+            base = weighted_scores(pools, z, names_g, weights)
+            items_g = items
+            if M > 0 and any(seen_weights.values()):
+                more, _ = top_candidates(pools, weighted_scores(pools, z, names_g, weights_test), M)
+                items_g = union_candidates(items, more)
+            first_g = pool_values(pools, base, items_g)
+            ces_g = [rerank_scores(reranker, rerank_queries[3], rerank_products, items_g, label="test (final stage)",
+                                   cache=cache)]
+            if extra is not None:
+                ces_g.append(rerank_scores(extra, extra_queries[3], extra_products, items_g,
+                                           label="test (final stage, 2nd)", cache=ce_cache("test", args.rerank_extra)))
+            F_g = stage_features(items_g, first_g, pools, z, ces_g)
+            X_g = stage_matrix(F_g, ["fused"] + names_g + rr_names, items_g, gold_all,
+                               query_context([row["reviews"] for row in test]))
+            preds["stage_gbdt"] = top_items(items_g, stage_gbdt.scores(X_g, items_g))
             selected = "stage_gbdt"
         share = np.isin(preds[selected][:, 0], gold_all).mean() if selected in preds else float("nan")
         log(f"Final ranking ({selected}): {share:.1%} of top-1 picks are training products")
@@ -1274,6 +1345,9 @@ def main():
                         help="Second era estimate from similar labelled products (final stage only; needs --meta).")
     parser.add_argument("--stage-model", choices=("linear", "gbdt"), default="linear",
                         help="gbdt: learned final stage (trees) judged on real + proxy-seen queries.")
+    parser.add_argument("--seen-candidates", type=int, default=0,
+                        help="Learned final stage: add the top N of the fused ranking with the training-product "
+                             "channels to the candidates (they need reranker scores).")
     parser.add_argument("--rerank-weights", action="store_true",
                         help="Tune a weight per channel and reranker in the final stage (not only lambda).")
     parser.add_argument("--rerank-weights-min-gain", type=float, default=0.005,

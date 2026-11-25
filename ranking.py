@@ -321,6 +321,44 @@ class SeenMatch:
         out[:, known_items] = np.abs(query_stats[:, None, :] - known_stats[None, :, :]) @ self.coef
         return out
 
+    @staticmethod
+    def component_scores(query_stats, known_items, known_stats, n_products, j):
+        """-|difference| of one review statistic (index j of STAT_NAMES) against known reviews."""
+        out = np.full((len(query_stats), n_products), np.nan, dtype=np.float32)
+        out[:, known_items] = -np.abs(query_stats[:, None, j] - known_stats[None, :, j])
+        return out
+
+
+def query_context(review_lists):
+    """Per query: spread of its review years (std, range), mean log(1 + helpful votes), mean
+    rating, verified share. Tells the final stage how reliable review-statistic matching is."""
+    out = np.zeros((len(review_lists), 5), dtype=np.float32)
+    for i, revs in enumerate(review_lists):
+        if not revs:
+            continue
+        years = np.array([float(r.get("timestamp") or 0) for r in revs]) / YEAR_MS + 1970
+        out[i] = (years.std(), np.ptp(years),
+                  np.mean(np.log1p([float(r.get("helpful_vote") or 0) for r in revs])),
+                  np.mean([float(r.get("rating") or 0) for r in revs]),
+                  np.mean([float(bool(r.get("verified_purchase"))) for r in revs]))
+    return out
+
+
+def union_candidates(items, extra):
+    """Each row's candidates followed by the extra candidates it does not have yet (-1 padding)."""
+    out = np.full((len(items), items.shape[1] + extra.shape[1]), -1, dtype=items.dtype)
+    out[:, :items.shape[1]] = items
+    for r in range(len(items)):
+        new = extra[r][(extra[r] >= 0) & ~np.isin(extra[r], items[r])]
+        out[r, items.shape[1]:items.shape[1] + len(new)] = new
+    return out
+
+
+def pool_values(pools, values, items):
+    """values (n, P) aligned with the pools, read at candidate items (n, k); -inf for padding."""
+    got = candidate_columns(pools, values[..., None].astype(np.float32), items)[..., 0]
+    return np.where(items >= 0, got, -np.inf).astype(np.float32)
+
 
 def append_channel(pools, z, score_fn, block=64):
     """Add a channel to existing pools: z-score score_fn(start, stop) (rows, n_products) over the
@@ -358,10 +396,11 @@ def stage_features(items, first_stage, pools, z, rerank_scores_list):
 
 
 STAGE_BASE = ("fused", "bm25", "character", "pretrained", "finetuned", "category", "era", "era_knn",
-              "meta_seen", "rerank", "rerank2")
+              "meta_seen", "meta_dt", "meta_dh", "meta_dr", "meta_dv", "rerank", "rerank2")
+META_COMPONENTS = {"meta_dt": 0, "meta_dh": 2, "meta_dr": 3, "meta_dv": 4}  # -> index in STAT_NAMES
 
 
-def stage_matrix(F, feat_names, items, known_items):
+def stage_matrix(F, feat_names, items, known_items, query_ctx=None):
     """Per-candidate features (n, k, d) for the learned final stage: the z-scored stage features
     (missing ones -> 0), whether the candidate is a training product, the reranker rank within the
     query, and query context: the best meta_seen among training-product candidates, the
@@ -383,6 +422,8 @@ def stage_matrix(F, feat_names, items, known_items):
         known.astype(np.float32), rank, np.broadcast_to(best, (n, k)), gap,
         np.broadcast_to(known.any(axis=1, keepdims=True), (n, k)).astype(np.float32),
         np.broadcast_to(margin, (n, k))]
+    ctx = np.zeros((n, 5), dtype=np.float32) if query_ctx is None else np.asarray(query_ctx, dtype=np.float32)
+    cols += [np.broadcast_to(ctx[:, j:j + 1], (n, k)) for j in range(ctx.shape[1])]
     return np.stack(cols, axis=2).astype(np.float32)
 
 
