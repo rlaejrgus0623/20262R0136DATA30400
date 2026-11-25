@@ -966,7 +966,12 @@ def run(args):
                     sf, M = args.seen_fraction, args.seen_candidates
                     meta_names = ["meta_seen"] + list(META_COMPONENTS)
                     w_seen_fused = dict(weights, **seen_weights)
-                    q_ctx = [query_context([row["reviews"] for row in rows]) for rows in splits]
+                    # Query context (spread of review years, ...) depends on how many reviews a query has.
+                    # Real queries have 5 and proxy queries 3, so it would let the model tell the cases
+                    # apart by length instead of by evidence (v8: validation +2%p, Kaggle -0.2%p).
+                    use_ctx = args.stage_query_context
+                    q_ctx = [query_context([row["reviews"] for row in rows]) if use_ctx else None for rows in splits]
+                    u_share = args.proxy_unseen_share
 
                     def add_meta(pools_s, z_s, st_q, known_items, known_stats):
                         z_s = append_channel(pools_s, z_s, lambda s, e: seen_model.scores(
@@ -1024,8 +1029,17 @@ def run(args):
                         rq = budget_tokens(reranker.tokenizer, px["groups"], args.rerank_query_length)
                         rq2 = budget_tokens(extra.tokenizer, px["groups"], args.rerank_query_length) if extra else None
                         F = stage_features(it_u, first_u, px["pools"], z_p, score_all(rq, rq2, it_u, f"proxy_{label}"))
+                        ctx_p = query_context([row["reviews"][:3] for row in rows]) if use_ctx else None
                         parts[("seen", label)] = {"items": it_u, "gold": px["gold"], "X": stage_matrix(
-                            F, fn, it_u, known, query_context([row["reviews"][:3] for row in rows]))}
+                            F, fn, it_u, known, ctx_p)}
+                        if u_share > 0:
+                            # the same proxy queries with nothing known about their gold: 3-review
+                            # queries of both kinds, so the number of reviews tells nothing
+                            z_u = add_meta(px["pools"], px["z"][..., keep], px["stats"], gold_fit, stats[0])
+                            it_v, first_v = expand(px["pools"], z_u, names_p, px["items"])
+                            F_u = stage_features(it_v, first_v, px["pools"], z_u, score_all(rq, rq2, it_v, f"proxy_{label}"))
+                            parts[("unseen", label)] = {"items": it_v, "gold": px["gold"], "X": stage_matrix(
+                                F_u, fn, it_v, gold_fit, ctx_p)}
                     for key, part in parts.items():
                         part["recall_ceiling"] = float(np.mean((part["items"] == part["gold"][:, None]).any(1)))
                     log("Gold within the final-stage candidates: " + ", ".join(
@@ -1039,23 +1053,36 @@ def run(args):
                         return recall_at_10(top_items(part["items"][sel], model.scores(part["X"][sel], part["items"][sel])),
                                             part["gold"][sel])
 
+                    def share(kind):
+                        if kind == "seen":
+                            return sf
+                        has_u = ("unseen", "tune") in parts
+                        return (1 - sf) * ((1 - u_share) if kind == "real" else u_share) if has_u else (1 - sf)
+
+                    def fit_parts(label_set, rows=None):
+                        return StageModel().fit([
+                            (p["X"] if rows is None else p["X"][rows], p["items"] if rows is None else p["items"][rows],
+                             p["gold"] if rows is None else p["gold"][rows], share(a) / len(label_set))
+                            for (a, b), p in parts.items() if b in label_set])
+
                     log("Learned final stage: 5-fold cross-validation on tune...")
                     fold = np.random.default_rng(SEED).permutation(len(gold_tune)) % 5
-                    rt, st_ = parts[("real", "tune")], parts[("seen", "tune")]
-                    oof_r = np.full(rt["items"].shape, -np.inf, dtype=np.float32)
-                    oof_s = np.full(st_["items"].shape, -np.inf, dtype=np.float32)
+                    oof = {key: np.full(p["items"].shape, -np.inf, dtype=np.float32)
+                           for key, p in parts.items() if key[1] == "tune"}
                     for f in range(5):
-                        tr = fold != f
-                        m = StageModel().fit([(rt["X"][tr], rt["items"][tr], rt["gold"][tr], 1 - sf),
-                                              (st_["X"][tr], st_["items"][tr], st_["gold"][tr], sf)])
-                        oof_r[~tr] = m.scores(rt["X"][~tr], rt["items"][~tr])
-                        oof_s[~tr] = m.scores(st_["X"][~tr], st_["items"][~tr])
-                    g_r = recall_at_10(top_items(rt["items"], oof_r), rt["gold"])
-                    g_s = recall_at_10(top_items(st_["items"], oof_s), st_["gold"])
-                    stage_gbdt = StageModel().fit([(rt["X"], rt["items"], rt["gold"], 1 - sf),
-                                                   (st_["X"], st_["items"], st_["gold"], sf)])
-                    rh, sh = parts[("real", "holdout")], parts[("seen", "holdout")]
-                    h_r, h_s = part_recall(rh, stage_gbdt), part_recall(sh, stage_gbdt)
+                        m = fit_parts({"tune"}, fold != f)
+                        for key in oof:
+                            p = parts[key]
+                            oof[key][fold == f] = m.scores(p["X"][fold == f], p["items"][fold == f])
+                    cv = {key[0]: recall_at_10(top_items(parts[key]["items"], o), parts[key]["gold"])
+                          for key, o in oof.items()}
+                    g_r, g_s = cv["real"], cv["seen"]
+                    stage_gbdt = fit_parts({"tune"})
+                    hold_r = {a: part_recall(p, stage_gbdt) for (a, b), p in parts.items() if b == "holdout"}
+                    h_r, h_s = hold_r["real"], hold_r["seen"]
+                    if "unseen" in cv:
+                        log(f"Learned final stage on proxy queries with unknown gold: tune(CV) {cv['unseen']:.4f}, "
+                            f"holdout {hold_r['unseen']:.4f}")
                     l_t = (lin[("real", "tune")], lin[("seen", "tune")])
                     l_h = (lin[("real", "holdout")], lin[("seen", "holdout")])
                     use_gbdt = J(g_r, g_s) >= J(*l_t) + args.rerank_weights_min_gain
@@ -1066,6 +1093,8 @@ def run(args):
                         "holdout": {"J": J(h_r, h_s), "real": h_r, "proxy_seen": h_s},
                         "holdout_linear": {"J": J(*l_h), "real": l_h[0], "proxy_seen": l_h[1]},
                         "recall_ceiling": {f"{a}_{b}": p["recall_ceiling"] for (a, b), p in parts.items()},
+                        "proxy_unseen": {"tune_cv": cv.get("unseen"), "holdout": hold_r.get("unseen")},
+                        "query_context": bool(use_ctx), "proxy_unseen_share": u_share,
                         "used": bool(use_gbdt)}
                     log(f"Learned final stage J (= {1 - sf:.2f} x real + {sf:.2f} x proxy seen, all proxy queries seen): "
                         f"tune(CV) {J(g_r, g_s):.4f} [real {g_r:.4f}, seen {g_s:.4f}] vs linear {J(*l_t):.4f} "
@@ -1074,8 +1103,7 @@ def run(args):
                         f"{'used' if use_gbdt else 'not used'}")
                     if use_gbdt:
                         log("Refitting the learned final stage on tune + holdout...")
-                        stage_gbdt = StageModel().fit([(p["X"], p["items"], p["gold"], (1 - sf if a == "real" else sf) / 2)
-                                                       for (a, b), p in parts.items()])
+                        stage_gbdt = fit_parts({"tune", "holdout"})
                     else:
                         stage_gbdt = None
                     del parts
@@ -1259,7 +1287,7 @@ def run(args):
                                            label="test (final stage, 2nd)", cache=ce_cache("test", args.rerank_extra)))
             F_g = stage_features(items_g, first_g, pools, z, ces_g)
             X_g = stage_matrix(F_g, ["fused"] + names_g + rr_names, items_g, gold_all,
-                               query_context([row["reviews"] for row in test]))
+                               query_context([row["reviews"] for row in test]) if args.stage_query_context else None)
             preds["stage_gbdt"] = top_items(items_g, stage_gbdt.scores(X_g, items_g))
             selected = "stage_gbdt"
         share = np.isin(preds[selected][:, 0], gold_all).mean() if selected in preds else float("nan")
@@ -1345,6 +1373,11 @@ def main():
                         help="Second era estimate from similar labelled products (final stage only; needs --meta).")
     parser.add_argument("--stage-model", choices=("linear", "gbdt"), default="linear",
                         help="gbdt: learned final stage (trees) judged on real + proxy-seen queries.")
+    parser.add_argument("--stage-query-context", action="store_true",
+                        help="Give the learned final stage the query's review spread (off: it differs between "
+                             "5-review real and 3-review proxy queries).")
+    parser.add_argument("--proxy-unseen-share", type=float, default=0.5,
+                        help="Share of the unseen-gold training weight given to proxy queries with unknown gold.")
     parser.add_argument("--seen-candidates", type=int, default=0,
                         help="Learned final stage: add the top N of the fused ranking with the training-product "
                              "channels to the candidates (they need reranker scores).")
