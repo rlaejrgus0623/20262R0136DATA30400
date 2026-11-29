@@ -24,10 +24,11 @@ from torch.nn import functional as F
 from transformers import (AutoModel, AutoModelForSequenceClassification, AutoTokenizer,
                           get_linear_schedule_with_warmup)
 
-from ranking import (META_COMPONENTS, STAT_NAMES, CategoryModel, EraModel, LexicalIndex, SeenMatch, StageModel,
-                     append_channel, pool_values, query_context, union_candidates,
-                     build_pools, combine_rerank, dual_softmax, gold_ranks, metadata, mine_negatives,
-                     rank_report, recall_at_10, review_stats, reviews, rrf_scores, stage_features,
+from ranking import (META_COMPONENTS, STAT_NAMES, CategoryModel, EraModel, LexicalIndex, SeenMatch,
+                     StageModel, append_channel, pool_values, query_context, union_candidates,
+                     build_pools, combine_rerank, dual_softmax, evaluate_stage, gold_ranks, hit_mask,
+                     lookup_scores, metadata, mine_negatives, paired, parse_stage_variant,
+                     rank_report, recall_at_10, review_stats, reviews, rrf_scores, stage_extra, stage_features,
                      stage_matrix, top_candidates, top_items, tune_lambda, tune_weights, weighted_scores)
 
 SEED = 42
@@ -355,17 +356,21 @@ class Reranker:
 @torch.inference_mode()
 def rerank_scores(reranker, queries, products, items, batch=256, label="", cache=None, chunk=2000):
     """Cross-encoder scores for every candidate (n, k). Pairs are batched by length to cut padding.
-    With `cache` (a folder) every `chunk` queries is saved together with its candidates and reused
-    when the candidates are unchanged, so an interrupted run resumes and later runs skip scoring."""
+    With `cache` (a folder) every `chunk` queries is saved with its candidates; a later call reuses
+    every (query, product) pair scored before, so an interrupted run resumes and later runs only score
+    new pairs. The cache keeps the union of all pairs ever scored, so runs at a different depth or
+    with different extra candidates do not discard each other's scores."""
     reranker.model.eval()
     out = np.full(items.shape, -np.inf, dtype=np.float32)
     if cache is not None:
         cache.mkdir(parents=True, exist_ok=True)
     total, done, began = int((items >= 0).sum()), 0, time.time()
+    scored, scoring_time = 0, 0.0
     for c_start in range(0, len(items), chunk):
         c_stop = min(c_start + chunk, len(items))
         saved = cache / f"{c_start:06d}_{c_stop:06d}.npz" if cache is not None else None
         need = items[c_start:c_stop] >= 0
+        old_items = old_scores = None
         if saved is not None and saved.exists():
             part = np.load(saved)
             if part["items"].shape[0] == need.shape[0]:  # reuse every (query, product) pair scored before
@@ -385,13 +390,32 @@ def rerank_scores(reranker, queries, products, items, batch=256, label="", cache
         lengths = np.array([len(queries[r]) + len(products[items[r, c]]) for r, c in zip(rows, cols)])
         order = np.argsort(lengths, kind="stable")
         rows, cols = rows[order], cols[order]
+        t0 = time.time()
         for start in range(0, len(rows), batch):
             r, c = rows[start:start + batch], cols[start:start + batch]
             out[r, c] = reranker.logits([queries[i] for i in r], [products[i] for i in items[r, c]]).cpu().numpy()
+        scored, scoring_time = scored + len(rows), scoring_time + time.time() - t0
         done += int((items[c_start:c_stop] >= 0).sum())
         if saved is not None:
-            np.savez(saved, items=items[c_start:c_stop], scores=out[c_start:c_stop])
-        log(f"Reranking {label}: {done}/{total} pairs ({time.time() - began:.0f}s)")
+            cur_items, cur_scores = items[c_start:c_stop], out[c_start:c_stop]
+            if old_items is not None:  # keep the pairs scored before that are not candidates now
+                rows_i, rows_s = [], []
+                for r in range(len(cur_items)):
+                    keep = cur_items[r] >= 0
+                    extra_old = (old_items[r] >= 0) & ~np.isin(old_items[r], cur_items[r][keep])
+                    rows_i.append(np.r_[cur_items[r][keep], old_items[r][extra_old]])
+                    rows_s.append(np.r_[cur_scores[r][keep], old_scores[r][extra_old]])
+                width = max(len(x) for x in rows_i)
+                cur_items = np.full((len(rows_i), width), -1, dtype=np.int64)
+                cur_scores = np.full((len(rows_i), width), -np.inf, dtype=np.float32)
+                for r, (a, b) in enumerate(zip(rows_i, rows_s)):
+                    cur_items[r, :len(a)], cur_scores[r, :len(b)] = a, b
+            tmp = saved.with_name(saved.stem + ".tmp.npz")
+            np.savez(tmp, items=cur_items, scores=cur_scores)
+            tmp.replace(saved)
+        rate = scored / max(scoring_time, 1e-9)
+        log(f"Reranking {label}: {done}/{total} pairs ({time.time() - began:.0f}s; {scored} newly scored, "
+            f"{rate:.0f} pairs/s, at most {(total - done) / max(rate, 1e-9) / 60:.0f} min left)")
     return out
 
 
@@ -816,6 +840,7 @@ def run(args):
             f"(seen gold {hp['seen_off']:.4f} -> {hp['seen_on']:.4f}, unseen gold {hp['unseen_off']:.4f} -> {hp['unseen_on']:.4f})")
 
     reranker, rerank_info, extra, stage_gbdt = None, {}, None, None
+    stage_choice = stage_base = stage_base_choice = None
     stage_weights, stage_seen = None, {n: 0.0 for n in seen_names}
     if args.rerank:
         def make_reranker(source):
@@ -981,14 +1006,16 @@ def run(args):
                                 st_q[s:e], known_items, known_stats, len(item_ids), j))
                         return z_s
 
-                    def expand(pools_s, z_s, names_s, items_s):
-                        """Base candidates + the top M of the fused ranking with the training-product
-                        channels; first-stage score = the base fused score."""
-                        base = weighted_scores(pools_s, z_s, names_s, weights)
+                    def seen_more(pools_s, z_s, names_s):
+                        """The top M of the fused ranking with the training-product channels (or None)."""
                         if M > 0 and any(seen_weights.values()):
-                            more, _ = top_candidates(pools_s, weighted_scores(pools_s, z_s, names_s, w_seen_fused), M)
-                            items_s = union_candidates(items_s, more)
-                        return items_s, pool_values(pools_s, base, items_s)
+                            return top_candidates(pools_s, weighted_scores(pools_s, z_s, names_s, w_seen_fused), M)[0]
+                        return None
+
+                    def candidates(base_items, more, d):
+                        """Final-stage candidates at depth d: the top d of the fused ranking + `more`."""
+                        it = base_items[:, :d]
+                        return union_candidates(it, more) if more is not None else it
 
                     def score_all(q_main, q_extra, items_s, label):
                         ces = [rerank_scores(reranker, q_main, rerank_products, items_s, label=label,
@@ -998,7 +1025,9 @@ def run(args):
                                                      cache=ce_cache(label, args.rerank_extra)))
                         return ces
 
-                    parts, lin = {}, {}
+                    # Everything the final stage needs, per part, at the full rerank depth k. Reranker
+                    # scores are computed once here; shallower depths (--stage-depths) only read them.
+                    ingredients, lin, lin_hits = {}, {}, {}
                     linear_w = dict(stage_weights, **stage_seen)
                     for label, idx, pools_s, z_s, it, gold_s, ces_base, first_base in (
                             ("tune", 1, pools_tune, z_tune_s, tune_items, gold_tune, ces_tune, tune_first),
@@ -1007,12 +1036,14 @@ def run(args):
                         names_g = stage_names + meta_names
                         fn = ["fused"] + names_g + rr_names
                         F_lin = stage_features(it, first_base, pools_s, z_g, ces_base)
-                        lin[("real", label)] = recall_at_10(top_items(it, weighted_scores(it, F_lin, fn, linear_w)), gold_s)
-                        it_u, first_u = expand(pools_s, z_g, names_g, it)
-                        F = stage_features(it_u, first_u, pools_s, z_g,
-                                           score_all(rerank_queries[idx], extra_queries[idx] if extra else None, it_u, label))
-                        parts[("real", label)] = {"items": it_u, "gold": gold_s,
-                                                  "X": stage_matrix(F, fn, it_u, gold_fit, q_ctx[idx])}
+                        lin_hits[("real", label)] = hit_mask(it, weighted_scores(it, F_lin, fn, linear_w), gold_s)
+                        lin[("real", label)] = float(lin_hits[("real", label)].mean())
+                        more = seen_more(pools_s, z_g, names_g)
+                        it_u = candidates(it, more, k)
+                        ingredients[("real", label)] = dict(
+                            pools=pools_s, z=z_g, names=names_g, base=it, more=more, items_full=it_u,
+                            ces_full=score_all(rerank_queries[idx], extra_queries[idx] if extra else None, it_u, label),
+                            gold=gold_s, known=gold_fit, ctx=q_ctx[idx])
                     for label, px in proxy.items():
                         idx = 1 if label == "tune" else 2
                         rows = splits[idx]
@@ -1023,62 +1054,107 @@ def run(args):
                         z_p = add_meta(px["pools"], px["z"][..., keep], px["stats"], known, known_stats)
                         fn = ["fused"] + names_p + rr_names
                         F_lin = stage_features(px["items"], px["first"], px["pools"], z_p, px["ces"])
-                        lin[("seen", label)] = recall_at_10(
-                            top_items(px["items"], weighted_scores(px["items"], F_lin, fn, linear_w)), px["gold"])
-                        it_u, first_u = expand(px["pools"], z_p, names_p, px["items"])
+                        lin_hits[("seen", label)] = hit_mask(px["items"], weighted_scores(px["items"], F_lin, fn, linear_w),
+                                                             px["gold"])
+                        lin[("seen", label)] = float(lin_hits[("seen", label)].mean())
                         rq = budget_tokens(reranker.tokenizer, px["groups"], args.rerank_query_length)
                         rq2 = budget_tokens(extra.tokenizer, px["groups"], args.rerank_query_length) if extra else None
-                        F = stage_features(it_u, first_u, px["pools"], z_p, score_all(rq, rq2, it_u, f"proxy_{label}"))
                         ctx_p = query_context([row["reviews"][:3] for row in rows]) if use_ctx else None
-                        parts[("seen", label)] = {"items": it_u, "gold": px["gold"], "X": stage_matrix(
-                            F, fn, it_u, known, ctx_p)}
+                        more = seen_more(px["pools"], z_p, names_p)
+                        it_u = candidates(px["items"], more, k)
+                        ingredients[("seen", label)] = dict(
+                            pools=px["pools"], z=z_p, names=names_p, base=px["items"], more=more, items_full=it_u,
+                            ces_full=score_all(rq, rq2, it_u, f"proxy_{label}"), gold=px["gold"], known=known, ctx=ctx_p)
                         if u_share > 0:
                             # the same proxy queries with nothing known about their gold: 3-review
                             # queries of both kinds, so the number of reviews tells nothing
                             z_u = add_meta(px["pools"], px["z"][..., keep], px["stats"], gold_fit, stats[0])
-                            it_v, first_v = expand(px["pools"], z_u, names_p, px["items"])
-                            F_u = stage_features(it_v, first_v, px["pools"], z_u, score_all(rq, rq2, it_v, f"proxy_{label}"))
-                            parts[("unseen", label)] = {"items": it_v, "gold": px["gold"], "X": stage_matrix(
-                                F_u, fn, it_v, gold_fit, ctx_p)}
-                    for key, part in parts.items():
-                        part["recall_ceiling"] = float(np.mean((part["items"] == part["gold"][:, None]).any(1)))
-                    log("Gold within the final-stage candidates: " + ", ".join(
-                        f"{a} {b} {p['recall_ceiling']:.4f}" for (a, b), p in parts.items()))
+                            more_u = seen_more(px["pools"], z_u, names_p)
+                            it_v = candidates(px["items"], more_u, k)
+                            ingredients[("unseen", label)] = dict(
+                                pools=px["pools"], z=z_u, names=names_p, base=px["items"], more=more_u, items_full=it_v,
+                                ces_full=score_all(rq, rq2, it_v, f"proxy_{label}"), gold=px["gold"], known=gold_fit,
+                                ctx=ctx_p)
+
+                    def make_part(ing, d, with_extra):
+                        """Final-stage inputs of one part at depth d (+ stage_extra features)."""
+                        it = candidates(ing["base"], ing["more"], d)
+                        first = pool_values(ing["pools"], weighted_scores(ing["pools"], ing["z"], ing["names"], weights), it)
+                        fn = ["fused"] + ing["names"] + rr_names
+                        F = stage_features(it, first, ing["pools"], ing["z"],
+                                           [lookup_scores(ing["items_full"], c, it) for c in ing["ces_full"]])
+                        X = stage_matrix(F, fn, it, ing["known"], ing["ctx"])
+                        if with_extra:
+                            X = np.concatenate([X, stage_extra(F, fn, it)], axis=2)
+                        return {"items": it, "gold": ing["gold"], "X": X}
 
                     def J(r_real, r_seen):
                         return (1 - sf) * r_real + sf * r_seen
 
-                    def part_recall(part, model, mask=None):
-                        sel = slice(None) if mask is None else mask
-                        return recall_at_10(top_items(part["items"][sel], model.scores(part["X"][sel], part["items"][sel])),
-                                            part["gold"][sel])
+                    has_u = ("unseen", "tune") in ingredients
 
                     def share(kind):
                         if kind == "seen":
                             return sf
-                        has_u = ("unseen", "tune") in parts
                         return (1 - sf) * ((1 - u_share) if kind == "real" else u_share) if has_u else (1 - sf)
 
-                    def fit_parts(label_set, rows=None):
-                        return StageModel().fit([
-                            (p["X"] if rows is None else p["X"][rows], p["items"] if rows is None else p["items"][rows],
-                             p["gold"] if rows is None else p["gold"][rows], share(a) / len(label_set))
-                            for (a, b), p in parts.items() if b in label_set])
+                    def fmt(r):
+                        extra_u = f", unseen {r['unseen']:.4f}" if "unseen" in r else ""
+                        return f"{J(r['real'], r['seen']):.4f} [real {r['real']:.4f}, seen {r['seen']:.4f}{extra_u}]"
 
-                    log("Learned final stage: 5-fold cross-validation on tune...")
+                    # Grid: candidate depth x final-stage variant, each judged by 5-fold CV on tune (the
+                    # first configuration is the baseline: depth 50 + gbdt reproduces v9). Holdout is
+                    # reported for every configuration but never used to choose.
+                    depths = args.stage_depths or [k]
+                    configs = [(d, v) for d in depths for v in args.stage_variants]
                     fold = np.random.default_rng(SEED).permutation(len(gold_tune)) % 5
-                    oof = {key: np.full(p["items"].shape, -np.inf, dtype=np.float32)
-                           for key, p in parts.items() if key[1] == "tune"}
-                    for f in range(5):
-                        m = fit_parts({"tune"}, fold != f)
-                        for key in oof:
-                            p = parts[key]
-                            oof[key][fold == f] = m.scores(p["X"][fold == f], p["items"][fold == f])
-                    cv = {key[0]: recall_at_10(top_items(parts[key]["items"], o), parts[key]["gold"])
-                          for key, o in oof.items()}
+                    results, ceilings = {}, {}
+                    log(f"Learned final stage: 5-fold cross-validation on tune, {len(configs)} configuration(s) "
+                        f"(depths {depths} x variants {args.stage_variants})...")
+                    for d in depths:
+                        built = {}
+                        for v in args.stage_variants:
+                            cfg, use_x = parse_stage_variant(v)
+                            if use_x not in built:
+                                built[use_x] = {key: make_part(ing, d, use_x) for key, ing in ingredients.items()}
+                            parts = built[use_x]
+                            if d not in ceilings:
+                                ceilings[d] = {f"{a}_{b}": float(np.mean((p["items"] == p["gold"][:, None]).any(1)))
+                                               for (a, b), p in parts.items()}
+                                log(f"Gold within the final-stage candidates (depth {d}): " + ", ".join(
+                                    f"{key.replace('_', ' ')} {c:.4f}" for key, c in ceilings[d].items()))
+                            began = time.time()
+                            try:
+                                res = evaluate_stage(parts, cfg, fold, share)
+                            except ImportError as error:
+                                log(f"Final-stage config depth {d} {v}: skipped ({error}; pip install lightgbm)")
+                                continue
+                            results[(d, v)] = res
+                            log(f"Final-stage config depth {d} {v}: tune(CV) J {fmt(res['cv'])}; "
+                                f"holdout J {fmt(res['holdout'])} ({time.time() - began:.0f}s)")
+                        del built
+                    if not results:
+                        raise RuntimeError("no final-stage configuration could be evaluated")
+                    baseline = next(c for c in configs if c in results)
+                    j_cv = {c: J(r["cv"]["real"], r["cv"]["seen"]) for c, r in results.items()}
+                    best = max(j_cv, key=j_cv.get)
+                    chosen = best if j_cv[best] >= j_cv[baseline] + args.stage_variant_min_gain else baseline
+                    for c, r in results.items():
+                        if c != baseline:
+                            cmp = {a: paired(h, results[baseline]["holdout_hits"][a]) for a, h in r["holdout_hits"].items()}
+                            log(f"  holdout, depth {c[0]} {c[1]} vs baseline depth {baseline[0]} {baseline[1]} (queries won/lost, "
+                                f"sign test): " + "; ".join(f"{a} +{w}/-{l} p={p:.3f}" for a, (w, l, p) in cmp.items()))
+                    log(f"Final-stage configuration chosen on tune(CV): depth {chosen[0]} {chosen[1]} "
+                        f"(best {best[0]} {best[1]} J {j_cv[best]:.4f} vs baseline {baseline[0]} {baseline[1]} J {j_cv[baseline]:.4f}, "
+                        f"needs +{args.stage_variant_min_gain})")
+                    hits_file = {f"linear_{a}_{b}": h for (a, b), h in lin_hits.items()}
+                    for (d, v), r in results.items():
+                        hits_file.update({f"d{d}_{v}_{a}_holdout": h for a, h in r["holdout_hits"].items()})
+                        hits_file.update({f"d{d}_{v}_{a}_tunecv": h for a, h in r["cv_hits"].items()})
+                    np.savez(args.output / "stage_hits.npz", **hits_file)
+
+                    cv, hold_r = results[chosen]["cv"], results[chosen]["holdout"]
                     g_r, g_s = cv["real"], cv["seen"]
-                    stage_gbdt = fit_parts({"tune"})
-                    hold_r = {a: part_recall(p, stage_gbdt) for (a, b), p in parts.items() if b == "holdout"}
                     h_r, h_s = hold_r["real"], hold_r["seen"]
                     if "unseen" in cv:
                         log(f"Learned final stage on proxy queries with unknown gold: tune(CV) {cv['unseen']:.4f}, "
@@ -1087,26 +1163,42 @@ def run(args):
                     l_h = (lin[("real", "holdout")], lin[("seen", "holdout")])
                     use_gbdt = J(g_r, g_s) >= J(*l_t) + args.rerank_weights_min_gain
                     rerank_info["gbdt"] = {
-                        "seen_candidates": M,
+                        "seen_candidates": M, "depth": chosen[0], "variant": chosen[1],
+                        "baseline": {"depth": baseline[0], "variant": baseline[1]},
                         "tune_cv": {"J": J(g_r, g_s), "real": g_r, "proxy_seen": g_s},
                         "tune_linear": {"J": J(*l_t), "real": l_t[0], "proxy_seen": l_t[1]},
                         "holdout": {"J": J(h_r, h_s), "real": h_r, "proxy_seen": h_s},
                         "holdout_linear": {"J": J(*l_h), "real": l_h[0], "proxy_seen": l_h[1]},
-                        "recall_ceiling": {f"{a}_{b}": p["recall_ceiling"] for (a, b), p in parts.items()},
+                        "recall_ceiling": ceilings[chosen[0]],
                         "proxy_unseen": {"tune_cv": cv.get("unseen"), "holdout": hold_r.get("unseen")},
+                        "configs": {f"d{d}_{v}": {"tune_cv": dict(r["cv"], J=j_cv[(d, v)]),
+                                                  "holdout": dict(r["holdout"], J=J(r["holdout"]["real"], r["holdout"]["seen"]))}
+                                    for (d, v), r in results.items()},
                         "query_context": bool(use_ctx), "proxy_unseen_share": u_share,
                         "used": bool(use_gbdt)}
-                    log(f"Learned final stage J (= {1 - sf:.2f} x real + {sf:.2f} x proxy seen, all proxy queries seen): "
+                    log(f"Learned final stage J (= {1 - sf:.2f} x real + {sf:.2f} x proxy seen, all proxy queries seen; "
+                        f"depth {chosen[0]} {chosen[1]}): "
                         f"tune(CV) {J(g_r, g_s):.4f} [real {g_r:.4f}, seen {g_s:.4f}] vs linear {J(*l_t):.4f} "
                         f"[real {l_t[0]:.4f}, seen {l_t[1]:.4f}]; holdout {J(h_r, h_s):.4f} [real {h_r:.4f}, "
                         f"seen {h_s:.4f}] vs linear {J(*l_h):.4f} [real {l_h[0]:.4f}, seen {l_h[1]:.4f}] -> "
                         f"{'used' if use_gbdt else 'not used'}")
+
+                    def refit(c):
+                        cfg, use_x = parse_stage_variant(c[1])
+                        parts = {key: make_part(ing, c[0], use_x) for key, ing in ingredients.items()}
+                        model = StageModel(**cfg).fit([(p["X"], p["items"], p["gold"], share(a) / 2)
+                                                       for (a, b), p in parts.items()])
+                        return model, {"depth": c[0], "variant": c[1], "extra": use_x}
+
                     if use_gbdt:
-                        log("Refitting the learned final stage on tune + holdout...")
-                        stage_gbdt = fit_parts({"tune", "holdout"})
+                        log(f"Refitting the learned final stage (depth {chosen[0]} {chosen[1]}) on tune + holdout...")
+                        stage_gbdt, stage_choice = refit(chosen)
+                        if chosen != baseline:
+                            log(f"Refitting the baseline (depth {baseline[0]} {baseline[1]}) too: ablation_stage_baseline.csv")
+                            stage_base, stage_base_choice = refit(baseline)
                     else:
                         stage_gbdt = None
-                    del parts
+                    del ingredients
         else:
             log("Reranker never beat the fused ranking on tune: not used.")
             del reranker
@@ -1275,20 +1367,34 @@ def run(args):
                 names_g.append(comp)
             M = args.seen_candidates
             base = weighted_scores(pools, z, names_g, weights)
-            items_g = items
+            more = None
             if M > 0 and any(seen_weights.values()):
                 more, _ = top_candidates(pools, weighted_scores(pools, z, names_g, weights_test), M)
-                items_g = union_candidates(items, more)
-            first_g = pool_values(pools, base, items_g)
-            ces_g = [rerank_scores(reranker, rerank_queries[3], rerank_products, items_g, label="test (final stage)",
-                                   cache=cache)]
+            # score every candidate of the full depth once; shallower configurations only read them
+            items_full = union_candidates(items, more) if more is not None else items
+            ces_full = [rerank_scores(reranker, rerank_queries[3], rerank_products, items_full,
+                                      label="test (final stage)", cache=cache)]
             if extra is not None:
-                ces_g.append(rerank_scores(extra, extra_queries[3], extra_products, items_g,
-                                           label="test (final stage, 2nd)", cache=ce_cache("test", args.rerank_extra)))
-            F_g = stage_features(items_g, first_g, pools, z, ces_g)
-            X_g = stage_matrix(F_g, ["fused"] + names_g + rr_names, items_g, gold_all,
-                               query_context([row["reviews"] for row in test]) if args.stage_query_context else None)
-            preds["stage_gbdt"] = top_items(items_g, stage_gbdt.scores(X_g, items_g))
+                ces_full.append(rerank_scores(extra, extra_queries[3], extra_products, items_full,
+                                              label="test (final stage, 2nd)", cache=ce_cache("test", args.rerank_extra)))
+            ctx_test = query_context([row["reviews"] for row in test]) if args.stage_query_context else None
+
+            def stage_predict(model, choice):
+                items_g = items[:, :choice["depth"]]
+                if more is not None:
+                    items_g = union_candidates(items_g, more)
+                fn = ["fused"] + names_g + rr_names
+                F_g = stage_features(items_g, pool_values(pools, base, items_g), pools, z,
+                                     [lookup_scores(items_full, c, items_g) for c in ces_full])
+                X_g = stage_matrix(F_g, fn, items_g, gold_all, ctx_test)
+                if choice["extra"]:
+                    X_g = np.concatenate([X_g, stage_extra(F_g, fn, items_g)], axis=2)
+                return top_items(items_g, model.scores(X_g, items_g))
+
+            log(f"Test final stage: depth {stage_choice['depth']} {stage_choice['variant']}")
+            preds["stage_gbdt"] = stage_predict(stage_gbdt, stage_choice)
+            if stage_base is not None:
+                preds["stage_baseline"] = stage_predict(stage_base, stage_base_choice)
             selected = "stage_gbdt"
         share = np.isin(preds[selected][:, 0], gold_all).mean() if selected in preds else float("nan")
         log(f"Final ranking ({selected}): {share:.1%} of top-1 picks are training products")
@@ -1381,6 +1487,15 @@ def main():
     parser.add_argument("--seen-candidates", type=int, default=0,
                         help="Learned final stage: add the top N of the fused ranking with the training-product "
                              "channels to the candidates (they need reranker scores).")
+    parser.add_argument("--stage-variants", default="gbdt",
+                        help="Learned final stage: comma-separated variants compared by 5-fold CV on tune, the "
+                             "first is the baseline. gbdt (v7-v9), gbdt_bag (5 bagged models), lgb_rank "
+                             "(LightGBM LambdaMART), lgb_rank_bag; +x adds the stage_extra features.")
+    parser.add_argument("--stage-depths", default=None,
+                        help="Learned final stage: comma-separated candidate depths (<= --rerank-depth) compared "
+                             "on tune, e.g. 50,100; the first is the baseline (default: --rerank-depth).")
+    parser.add_argument("--stage-variant-min-gain", type=float, default=0.003,
+                        help="Tune(CV) J gain over the baseline configuration needed to choose another one.")
     parser.add_argument("--rerank-weights", action="store_true",
                         help="Tune a weight per channel and reranker in the final stage (not only lambda).")
     parser.add_argument("--rerank-weights-min-gain", type=float, default=0.005,
@@ -1435,6 +1550,25 @@ def main():
         parser.error("--rerank-group must be >= 2 and --rerank-depth >= 10.")
     if args.mine_depth <= args.mine_skip:
         parser.error("--mine-depth must be larger than --mine-skip.")
+    args.stage_variants = [v.strip() for v in args.stage_variants.split(",") if v.strip()]
+    try:
+        for v in args.stage_variants:
+            parse_stage_variant(v)
+        if args.stage_depths is not None:
+            args.stage_depths = [int(d) for d in args.stage_depths.split(",") if d.strip()]
+    except ValueError as error:
+        parser.error(str(error))
+    if not args.stage_variants or len(set(args.stage_variants)) != len(args.stage_variants):
+        parser.error("--stage-variants needs distinct variant names.")
+    if args.stage_depths is not None and (not args.stage_depths or len(set(args.stage_depths)) != len(args.stage_depths)
+                                          or min(args.stage_depths) < 10 or max(args.stage_depths) > args.rerank_depth):
+        parser.error("--stage-depths must be distinct values between 10 and --rerank-depth.")
+    if any(parse_stage_variant(v)[0]["kind"] == "lambdarank" for v in args.stage_variants):
+        try:
+            import lightgbm  # noqa: F401
+        except ImportError:
+            print("WARNING: lightgbm is not installed; lgb_rank variants will be skipped (pip install lightgbm)",
+                  flush=True)
     with threadpool_limits(limits=args.threads):
         run(args)
 

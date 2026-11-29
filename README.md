@@ -208,6 +208,23 @@ Kaggle 점수에서 역산한 test의 두 경우 (Kaggle ≈ 0.54 × 처음 보�
 
 v9는 train 상품 쿼리 성능을 v6 수준으로 되돌리면서 처음 보는 상품 쿼리의 상승 대부분을 유지했다. 남은 오류는 대부분 처음 보는 상품 쿼리 쪽이다(Kaggle 기준 약 14%p 대 3%p).
 
+### v10 (실행 전): 재정렬 깊이 100 + 최종 단계 비교
+
+`bash run_v10.sh 학번`으로 실행한다(v9 결과 필요). 신경망 학습은 없다. v9의 재정렬 점수(`outputs_v9/ce`)를 재사용하므로 새로 생기는 51~100위 쌍만 채점한다. 처음 보는 상품 쿼리(남은 오류 약 14%p)를 노린다.
+
+1. **재정렬 깊이 50 → 100** (`--rerank-depth 100`): 결합 순위 51~100위에 정답이 있는 쿼리(v2 분석 기준 약 5%)는 깊이 50에서는 절대 맞힐 수 없다. 재정렬기와 학습형 최종 단계가 상위 100개를 보게 한다.
+2. **최종 단계 비교** (`--stage-depths 50,100 --stage-variants ...`): 깊이 × 모델 조합을 tune 5겹 교차검증 J로 비교한다.
+   - `gbdt`: v7~v9의 모델
+   - `gbdt_bag`: 쿼리 80%, 특징 80%로 학습한 모델 5개의 평균. 분산이 줄어 private에서 더 안정적이다
+   - `lgb_rank`: LightGBM LambdaMART. 후보마다 정답 확률을 맞히는 대신 쿼리 안의 순서를 직접 학습한다(`pip install lightgbm` 필요, 없으면 건너뜀)
+   - `+x`: 쿼리 안 후보 기준의 특징을 추가한다. 주요 점수별 1위 후보와의 차이, 순위, 상위 10개 일치 수다. 모델 점수의 크기 자체는 쓰지 않는다(tune/holdout과 test의 재정렬기가 달라 점수 크기가 다를 수 있음). 상품 길이 같은 상품 자체의 특징은 넣지 않았다. train 상품과 나머지 카탈로그 상품의 차이를 배워 버릴 수 있기 때문이다.
+3. **선택 규칙**: 첫 조합(깊이 50 + `gbdt`)이 기준이고 v9를 그대로 재현한다(합성 데이터에서 v9 출력과 바이트 단위로 같음을 확인). 다른 조합은 tune(CV) J가 기준보다 0.3%p 이상 높을 때만 고른다. holdout J와 기준 대비 맞힌/틀린 쿼리 수(부호 검정)는 모든 조합에 대해 기록하지만 선택에는 쓰지 않는다. 쿼리별 결과는 `outputs_v10/stage_hits.npz`에 저장한다.
+4. **최종 제출 판단**: 고른 조합의 holdout이 기준 대비 처음 보는 상품(`real`)에서 이긴 쿼리가 진 쿼리보다 많을 때만 `학번_final.csv`를 쓴다. 아니면 `ablation_stage_baseline.csv`(v9와 같은 설정)를 제출한다. 조합 12개 중 최댓값을 고르면 tune 점수가 낙관적으로 나오므로, holdout에서 방향이 같은지 한 번 더 확인하는 것이다. 정답 리뷰를 아는 대리 쿼리(`seen`)만 오르고 `real`·`unseen`이 내려가면 v8과 같은 지름길을 의심한다.
+
+소요 시간: 새 쌍 채점 시간은 새 쌍 수 ≈ 50 × (tune·holdout·대리 쿼리 약 8천 개 + test 쿼리 수)를 처리 속도로 나눈 값이다. 로그의 `Reranking ...: ... pairs/s, at most N min left`로 확인한다. 최종 단계 조합 12개는 CPU로 약 10~15분이다. 중간에 끊겨도 같은 명령으로 다시 실행하면 이어서 진행한다. 재정렬 점수 캐시는 이제 지금까지 채점한 쌍을 모두 보관하므로, 같은 출력 폴더로 다시 실행할 때(`SRC=outputs_v10 OUT=outputs_v10b VARIANTS=gbdt bash run_v10.sh 학번` 등)는 채점 없이 20~30분이다. 너무 느리면 `DEPTH=75`로 줄인다.
+
+결과: (실행 후 기록)
+
 ## 사전학습 모델과 Honor Code
 
 과제는 공개 사전학습 모델 사용을 허용하되 Amazon 상품 데이터로 파인튜닝된 모델은 제외한다. 그래서 학습 데이터가 가장 명확하게 공개된 모델을 기본값으로 쓴다.
@@ -258,7 +275,7 @@ Contriever의 main 브랜치에는 `pytorch_model.bin`만 있다. 그래서 Hugg
 JupyterLab의 `conda_pytorch` 노트북에서 실행한다. torch는 커널에 설치된 것을 그대로 쓴다.
 
 ```python
-%pip install -q transformers==4.51.3 threadpoolctl==3.6.0 scikit-learn
+%pip install -q transformers==4.51.3 threadpoolctl==3.6.0 scikit-learn lightgbm
 import os
 os.environ["HF_HOME"] = "/home/ec2-user/SageMaker/hf"   # 모델 캐시를 영구 디스크에 저장
 %cd /home/ec2-user/SageMaker/<프로젝트 폴더>
@@ -316,4 +333,6 @@ os.environ["HF_HOME"] = "/home/ec2-user/SageMaker/hf"   # 모델 캐시를 영�
 | `run_v7.sh` | v7(학습형 최종 단계) 실행 스크립트, v6 다음에 실행 |
 | `run_v8.sh` | v8 실행 스크립트, v7 다음에 실행 |
 | `run_v9.sh` | v9 실행 스크립트, v8 다음에 실행 |
+| `run_v10.sh` | v10(재정렬 깊이 100, 최종 단계 깊이 × 모델 비교) 실행 스크립트, v9 다음에 실행 |
+| `check_submission.py` | 제출 파일 형식 검사(행 수, query_id, 쿼리당 서로 다른 카탈로그 상품 10개)와 이전 제출과의 비교 |
 | `requirements.txt` | 패키지 버전 |

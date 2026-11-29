@@ -428,37 +428,188 @@ def stage_matrix(F, feat_names, items, known_items, query_ctx=None):
 
 
 class StageModel:
-    """Learned final stage: gradient-boosted trees on stage_matrix features, trained pointwise
-    (gold or not) with each query part weighted by its share of test queries."""
+    """Learned final stage on stage_matrix features, each query part weighted by its share of test
+    queries.
+      kind="gbdt"        gradient-boosted trees trained pointwise (gold or not). bags=1 is the v7-v9
+                         model exactly; bags>1 averages models fitted on 80% of the queries of every
+                         part with 80% of the features per split (less variance, same bias).
+      kind="lambdarank"  LightGBM LambdaMART: learns the order within each query directly instead
+                         of P(gold) per candidate. Needs `pip install lightgbm` (ImportError otherwise)."""
 
-    def __init__(self, seed=SEED):
-        self.seed = seed
+    def __init__(self, seed=SEED, kind="gbdt", bags=1, subsample=0.8):
+        if kind not in ("gbdt", "lambdarank"):
+            raise ValueError(f"unknown final-stage model {kind}")
+        self.seed, self.kind, self.bags, self.subsample = seed, kind, bags, subsample
 
-    def fit(self, parts):
-        """parts: list of (X (n, k, d), items (n, k), gold (n,), share of test queries)."""
-        from sklearn.ensemble import HistGradientBoostingClassifier
-        Xs, ys, ws = [], [], []
+    def _rows(self, parts, rng=None):
+        """Flatten the parts to candidate rows (queries stay contiguous, as LambdaMART needs).
+        With `rng`, each part keeps a random `subsample` share of its queries."""
+        Xs, ys, ws, groups = [], [], [], []
         for X, items, gold, share in parts:
+            gold = np.asarray(gold)
+            if rng is not None:
+                keep = np.sort(rng.choice(len(items), size=max(1, int(round(self.subsample * len(items)))),
+                                          replace=False))
+                X, items, gold = X[keep], items[keep], gold[keep]
             valid = items >= 0
             if not valid.any():
                 continue
-            per_query = share / len(items) / np.maximum(valid.sum(axis=1, keepdims=True), 1)
+            label = items == gold[:, None]
+            if self.kind == "lambdarank":
+                # a query without its gold among the candidates has no pair to learn from
+                use = valid.any(axis=1) & (label & valid).any(axis=1)
+                X, items, label, valid = X[use], items[use], label[use], valid[use]
+                per_query = np.full((len(items), 1), share / max(len(use), 1))
+                groups.append(valid.sum(axis=1))
+            else:
+                per_query = share / len(items) / np.maximum(valid.sum(axis=1, keepdims=True), 1)
             Xs.append(X[valid])
-            ys.append((items == np.asarray(gold)[:, None])[valid])
+            ys.append(label[valid])
             ws.append(np.broadcast_to(per_query, items.shape)[valid])
         w = np.concatenate(ws)
-        self.model = HistGradientBoostingClassifier(
-            max_iter=300, learning_rate=0.05, max_leaf_nodes=31, min_samples_leaf=50,
-            l2_regularization=1.0, random_state=self.seed)
-        self.model.fit(np.concatenate(Xs), np.concatenate(ys), sample_weight=w / w.mean())
+        return (np.concatenate(Xs), np.concatenate(ys), w / w.mean(),
+                np.concatenate(groups) if groups else None)
+
+    def _fit_one(self, X, y, w, groups, seed, bagged):
+        if self.kind == "lambdarank":
+            import os
+            import lightgbm as lgb
+            model = lgb.LGBMRanker(
+                objective="lambdarank", n_estimators=300, learning_rate=0.05, num_leaves=31,
+                min_child_samples=50, reg_lambda=1.0, colsample_bytree=0.8 if bagged else 1.0,
+                lambdarank_truncation_level=20, random_state=seed, deterministic=True,
+                force_row_wise=True, n_jobs=int(os.environ.get("OMP_NUM_THREADS", 4)), verbose=-1)
+            return model.fit(X, y.astype(np.int32), group=groups, sample_weight=w)
+        from sklearn.ensemble import HistGradientBoostingClassifier
+        options = dict(max_iter=300, learning_rate=0.05, max_leaf_nodes=31, min_samples_leaf=50,
+                       l2_regularization=1.0, random_state=seed)
+        if bagged:
+            options["max_features"] = 0.8  # scikit-learn >= 1.4
+        return HistGradientBoostingClassifier(**options).fit(X, y, sample_weight=w)
+
+    def fit(self, parts):
+        """parts: list of (X (n, k, d), items (n, k), gold (n,), share of test queries)."""
+        self.models = []
+        for b in range(self.bags):
+            rng = np.random.default_rng(self.seed + 1000 + b) if self.bags > 1 else None
+            X, y, w, groups = self._rows(parts, rng)
+            self.models.append(self._fit_one(X, y, w, groups, self.seed + b, self.bags > 1))
+        self.model = self.models[0]
         return self
+
+    def _raw(self, model, X):
+        return model.predict(X) if self.kind == "lambdarank" else model.decision_function(X)
 
     def scores(self, X, items):
         valid = items >= 0
         out = np.full(items.shape, -np.inf, dtype=np.float32)
         if valid.any():
-            out[valid] = self.model.decision_function(X[valid])
+            out[valid] = np.mean([self._raw(m, X[valid]) for m in self.models], axis=0)
         return out
+
+
+# Final-stage variants compared on tune (5-fold CV): name[+x], "+x" adds stage_extra features.
+STAGE_VARIANTS = {"gbdt": {"kind": "gbdt"}, "gbdt_bag": {"kind": "gbdt", "bags": 5},
+                  "lgb_rank": {"kind": "lambdarank"}, "lgb_rank_bag": {"kind": "lambdarank", "bags": 5}}
+
+
+def parse_stage_variant(name):
+    """'gbdt_bag+x' -> ({'kind': 'gbdt', 'bags': 5}, True)."""
+    base, plus, suffix = name.strip().partition("+")
+    if base not in STAGE_VARIANTS or (plus and suffix != "x"):
+        raise ValueError(f"unknown final-stage variant {name!r}: use one of {sorted(STAGE_VARIANTS)}, optionally +x")
+    return dict(STAGE_VARIANTS[base]), bool(plus)
+
+
+EXTRA_GAP = ("rerank", "rerank2", "fused", "finetuned", "bm25")
+EXTRA_RANK = ("rerank2", "fused", "finetuned", "bm25")
+EXTRA_NAMES = ([f"gap_{n}" for n in EXTRA_GAP] + [f"rank_{n}" for n in EXTRA_RANK] + ["agree_top10"])
+
+
+def stage_extra(F, feat_names, items, top=10):
+    """Extra final-stage features, all relative to the query's own candidates (so they do not depend
+    on the scale of a model's scores, which differs between the tune/holdout reranker and the test
+    reranker): the gap to the best candidate for the main scores, the rank under the main scores
+    other than the reranker's (already in stage_matrix), and the share of those scores that put the
+    candidate in their top 10. A score that is missing gives a column of zeros (fixed width)."""
+    n, k = items.shape
+    valid = items >= 0
+    zero = np.zeros((n, k), dtype=np.float32)
+    present = {name: F[..., feat_names.index(name)] for name in set(EXTRA_GAP) | set(EXTRA_RANK)
+               if name in feat_names}
+    ranks = {name: np.argsort(np.argsort(-np.where(valid, x, -np.inf), axis=1, kind="stable"), axis=1)
+             for name, x in present.items()}
+    cols = []
+    for name in EXTRA_GAP:
+        if name not in present:
+            cols.append(zero)
+            continue
+        x = np.where(valid, present[name], -np.inf)
+        best = x.max(axis=1, keepdims=True)
+        cols.append(np.where(valid & np.isfinite(best), present[name] - np.where(np.isfinite(best), best, 0), -10.0))
+    for name in EXTRA_RANK:
+        cols.append(ranks[name] / max(k - 1, 1) if name in ranks else zero)
+    agree = sum((r < top).astype(np.float32) for r in ranks.values()) / max(len(ranks), 1)
+    cols.append(np.where(valid, agree, 0.0))
+    return np.stack(cols, axis=2).astype(np.float32)
+
+
+def lookup_scores(items_src, scores_src, items_dst):
+    """Scores (n, k_dst) of items_dst read from scores_src aligned with items_src; every valid
+    destination item must be among that row's source items. Padding (-1) -> -inf."""
+    out = np.full(items_dst.shape, -np.inf, dtype=np.float32)
+    for r in range(len(items_dst)):
+        src = items_src[r]
+        ok = src >= 0
+        order = np.argsort(src[ok], kind="stable")
+        keys, vals = src[ok][order], scores_src[r][ok][order]
+        dst = items_dst[r]
+        need = dst >= 0
+        pos = np.clip(np.searchsorted(keys, dst[need]), 0, max(len(keys) - 1, 0))
+        if need.any() and (len(keys) == 0 or not np.array_equal(keys[pos], dst[need])):
+            raise KeyError(f"row {r}: destination candidates missing from the source candidates")
+        out[r, need] = vals[pos]
+    return out
+
+
+def hit_mask(items, scores, gold, k=10):
+    """Per query: is the gold product in the top k under `scores`?"""
+    return (top_items(items, scores, k) == np.asarray(gold)[:, None]).any(axis=1)
+
+
+def evaluate_stage(parts, cfg, fold, share, log=None):
+    """One final-stage configuration: 5-fold CV on the tune parts (out-of-fold top 10 per query)
+    and a model fitted on all tune parts judged on the holdout parts.
+    parts: {(kind, split): {"items", "gold", "X"}}, kind in real/seen/unseen, split in tune/holdout;
+    the tune parts share their queries (row r = tune query r), so `fold` applies to all of them.
+    share(kind) -> share of test queries. Returns recalls and per-query hits."""
+    def fit(labels, rows=None):
+        sel = (lambda a: a) if rows is None else (lambda a: a[rows])
+        return StageModel(**cfg).fit([(sel(p["X"]), sel(p["items"]), sel(p["gold"]), share(a) / len(labels))
+                                      for (a, b), p in parts.items() if b in labels])
+
+    oof = {key: np.full(p["items"].shape, -np.inf, dtype=np.float32) for key, p in parts.items() if key[1] == "tune"}
+    for f in np.unique(fold):
+        m = fit({"tune"}, fold != f)
+        for key in oof:
+            p = parts[key]
+            oof[key][fold == f] = m.scores(p["X"][fold == f], p["items"][fold == f])
+    cv_hits = {key[0]: hit_mask(parts[key]["items"], o, parts[key]["gold"]) for key, o in oof.items()}
+    m = fit({"tune"})
+    hold_hits = {a: hit_mask(p["items"], m.scores(p["X"], p["items"]), p["gold"])
+                 for (a, b), p in parts.items() if b == "holdout"}
+    return {"cv": {a: float(h.mean()) for a, h in cv_hits.items()},
+            "holdout": {a: float(h.mean()) for a, h in hold_hits.items()},
+            "cv_hits": cv_hits, "holdout_hits": hold_hits}
+
+
+def paired(hits, base_hits):
+    """Queries won / lost against a baseline on the same queries, and a two-sided sign-test p-value."""
+    import math
+    wins, losses = int((hits & ~base_hits).sum()), int((~hits & base_hits).sum())
+    n, low = wins + losses, min(wins, losses)
+    p = 1.0 if n == 0 else min(1.0, 2 * sum(math.comb(n, i) for i in range(low + 1)) / 2 ** n)
+    return wins, losses, p
 
 
 # ----------------------------------------------------------------------------- assignment
