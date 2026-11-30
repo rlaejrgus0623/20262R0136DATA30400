@@ -670,6 +670,24 @@ def top_candidates(pools, scores, k):
     return items, values
 
 
+def extra_candidates(pools, seen_scores, base_items, known_items, m_top, m_known):
+    """Training-product candidates added to the fused top-k candidates (base_items): the top m_top
+    under `seen_scores` (the fused ranking with the training-product channels, as in v8-v10), then
+    the best m_known training products (known_items) under the same scores that are neither base
+    candidates nor among those, so that every one of them is new. (n, m_top + m_known) with -1
+    padding; the first m_top columns are always the v8-v10 extras. None if both counts are 0."""
+    parts = []
+    if m_top > 0:
+        parts.append(top_candidates(pools, seen_scores, m_top)[0])
+    if m_known > 0:
+        taken = np.concatenate([base_items] + parts, axis=1)
+        ok = np.isin(pools, known_items) & (pools >= 0)
+        for r in range(len(pools)):
+            ok[r] &= ~np.isin(pools[r], taken[r])
+        parts.append(top_candidates(pools, np.where(ok, seen_scores, -np.inf), m_known)[0])
+    return np.concatenate(parts, axis=1) if parts else None
+
+
 def zscore_valid(scores, valid):
     s = np.where(valid, scores, np.nan)
     mean = np.nanmean(s, axis=1, keepdims=True)
