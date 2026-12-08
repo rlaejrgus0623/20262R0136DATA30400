@@ -596,11 +596,11 @@ def evaluate_stage(parts, cfg, fold, share, log=None):
             oof[key][fold == f] = m.scores(p["X"][fold == f], p["items"][fold == f])
     cv_hits = {key[0]: hit_mask(parts[key]["items"], o, parts[key]["gold"]) for key, o in oof.items()}
     m = fit({"tune"})
-    hold_hits = {a: hit_mask(p["items"], m.scores(p["X"], p["items"]), p["gold"])
-                 for (a, b), p in parts.items() if b == "holdout"}
+    hold_top = {a: top_items(p["items"], m.scores(p["X"], p["items"])) for (a, b), p in parts.items() if b == "holdout"}
+    hold_hits = {a: (t == np.asarray(parts[(a, "holdout")]["gold"])[:, None]).any(axis=1) for a, t in hold_top.items()}
     return {"cv": {a: float(h.mean()) for a, h in cv_hits.items()},
             "holdout": {a: float(h.mean()) for a, h in hold_hits.items()},
-            "cv_hits": cv_hits, "holdout_hits": hold_hits}
+            "cv_hits": cv_hits, "holdout_hits": hold_hits, "holdout_top": hold_top}
 
 
 def paired(hits, base_hits):

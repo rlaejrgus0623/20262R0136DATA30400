@@ -6,6 +6,8 @@ Kaggle-only variants (train-review neighbours, dual-softmax assignment).
 """
 import argparse
 import csv
+import hashlib
+import inspect
 import json
 import time
 import os
@@ -24,8 +26,9 @@ from torch.nn import functional as F
 from transformers import (AutoModel, AutoModelForSequenceClassification, AutoTokenizer,
                           get_linear_schedule_with_warmup)
 
+from autoresearch import bench
 from ranking import (META_COMPONENTS, STAT_NAMES, CategoryModel, EraModel, LexicalIndex, SeenMatch,
-                     StageModel, append_channel, extra_candidates, pool_values, query_context, union_candidates,
+                     StageModel, append_channel, extra_candidates, clean, top, zscore_rows, pool_values, query_context, union_candidates,
                      build_pools, combine_rerank, dual_softmax, evaluate_stage, gold_ranks, hit_mask,
                      lookup_scores, metadata, mine_negatives, paired, parse_stage_variant,
                      rank_report, recall_at_10, review_stats, reviews, rrf_scores, stage_extra, stage_features,
@@ -56,6 +59,26 @@ METHODS = CHANNELS + ("rrf", "fused", "rerank")
 
 def log(message):
     print(f"[{time.strftime('%m-%d %H:%M')}] {message}", flush=True)
+
+
+# ----------------------------------------------------------------------------- cache keys
+# Caches are keyed by a fingerprint of the source code and settings their contents depend on, so an
+# experiment that changes tokenization, reranker inputs or channel computation never reuses stale
+# scores. LEGACY holds the fingerprints of the v10 code: caches written by v6-v10 keep their names.
+POOLS_VERSION = 1  # bump when a candidate channel is computed differently (channel_fn in run())
+LEGACY = {"enc": "0f8f99e995", "ce": "eee843917f", "pools_test": "83cac46534"}
+
+
+def fingerprint(*parts):
+    h = hashlib.sha1()
+    for part in parts:
+        h.update((inspect.getsource(part) if inspect.isroutine(part) or inspect.isclass(part)
+                  else repr(part)).encode())
+    return h.hexdigest()[:10]
+
+
+def cache_suffix(kind, fp):
+    return "" if LEGACY.get(kind) == fp else "_" + fp
 
 
 def preset(model_name):
@@ -453,6 +476,23 @@ def train_reranker(reranker, queries, products, gold, negatives, args, rng, on_e
 
 
 # ----------------------------------------------------------------------------- outputs
+def ar_dump_preds(out_dir, hold_rows, top_by_part, item_ids, aux):
+    """Predictions for the locked autoresearch scorer: <out>/preds/{real,seen,unseen}.npz + manifest.json.
+    Only product IDs of the top 10 per holdout query are written; the scorer reads gold labels itself."""
+    preds = Path(out_dir) / "preds"
+    preds.mkdir(parents=True, exist_ok=True)
+    qids = np.array([r["query_id"] for r in hold_rows], dtype=str)
+    ids = np.array(item_ids, dtype=str)
+    for part in bench.PARTS:
+        top10 = np.asarray(top_by_part[part])[:, :10]
+        if (top10 < 0).any():
+            raise ValueError(f"fewer than 10 candidates in part {part}")
+        np.savez(preds / f"{part}.npz", query_ids=qids, top10=ids[top10])
+    (preds / "manifest.json").write_text(json.dumps(bench.manifest(hold_rows)))
+    (Path(out_dir) / "aux.json").write_text(json.dumps(aux, allow_nan=False))
+    log(f"Wrote autoresearch predictions to {preds}")
+
+
 def save_csv(path, rows, rankings, item_ids):
     temporary = path.with_suffix(".tmp")
     with temporary.open("w", encoding="utf-8", newline="") as handle:
@@ -553,9 +593,12 @@ def diagnose(args, rows, review_texts, gold, pools, z, names, weights, category,
 
 # ----------------------------------------------------------------------------- main flow
 def run(args):
+    run_began = time.time()
     rng = np.random.default_rng(SEED)
     random.seed(SEED)
+    np.random.seed(SEED)
     torch.manual_seed(SEED)
+    torch.cuda.manual_seed_all(SEED)
     torch.set_num_threads(args.threads)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     log(f"Device: {device}")
@@ -622,11 +665,16 @@ def run(args):
                     for groups in review_groups]
     all_tokens = query_tokens[0] + query_tokens[1] + query_tokens[2]
 
+    enc_fp = fingerprint(tokenize_reviews, tokenize_products, embed, args.query_length, args.product_length,
+                         cfg["query_prefix"], cfg["passage_prefix"])
+    enc_sfx = cache_suffix("enc", enc_fp)
+    split_fp = hashlib.sha1("|".join(r["query_id"] for r in tune + hold).encode()).hexdigest()[:8]
+
     def pre_cache(label):  # pretrained embeddings: shareable between runs of the same base model
         if args.cache_dir is None or args.quick:
             return None
         suffix = "" if args.model == BASE_MODEL else "_" + slug(args.model)
-        return args.cache_dir / f"pretrained_{label}{suffix}.pt"
+        return args.cache_dir / f"pretrained_{label}{suffix}{enc_sfx}.pt"
 
     model = load_model(args.model, load_options, device, args)
     base_docs = encode(model, tokenizer, product_tokens, args, device, "pretrained catalog",
@@ -681,15 +729,30 @@ def run(args):
         del model
         model = load_model(checkpoint, load_options, device, args)
     trained_val = trains_val or bool(args.init_model)
-    val_docs = encode(model, tokenizer, product_tokens, args, device, "validation catalog")
-    val_q = [encode(model, tokenizer, query_tokens[i], args, device, f"validation {label}")
+    shared = args.pool_cache is not None and not trains_val and not args.quick
+
+    def enc_cache(name, source):
+        return (args.pool_cache / "enc" / f"{name}_{slug(source)}{enc_sfx}_{split_fp}.pt") if shared else None
+
+    pool_fp = fingerprint(build_pools, zscore_rows, top, LexicalIndex, CategoryModel, dense_scores, clean,
+                          POOLS_VERSION, args.bm25_k1, args.bm25_b, args.category, enc_fp, args.model, str(val_source))
+
+    def pool_ckpt(name):
+        return (args.pool_cache / "pools" / f"{name}_{pool_fp}_{split_fp}") if shared else None
+
+    val_docs = encode(model, tokenizer, product_tokens, args, device, "validation catalog",
+                      enc_cache("val_catalog", val_source))
+    val_q = [encode(model, tokenizer, query_tokens[i], args, device, f"validation {label}",
+                    enc_cache(f"val_{label}", val_source))
              for i, label in ((1, "tune"), (2, "holdout"))]
 
     log("Scoring tune and holdout queries with every channel...")
     pools_tune, z_tune = build_pools(channel_fn(texts[1], base_q[0], val_q[0], base_docs, val_docs,
-                                                category), len(tune), names, log=log)
+                                                category), len(tune), names, log=log,
+                                     checkpoint=pool_ckpt(f"tune_{'_'.join(names)}"))
     pools_hold, z_hold = build_pools(channel_fn(texts[2], base_q[1], val_q[1], base_docs, val_docs,
-                                                category), len(hold), names, log=log)
+                                                category), len(hold), names, log=log,
+                                     checkpoint=pool_ckpt(f"holdout_{'_'.join(names)}"))
     names_v = list(names)  # tune/holdout channels (+ era)
     stats = era = seen_model = None
     if args.meta:
@@ -738,7 +801,8 @@ def run(args):
 
     fit_q = None
     if args.neighbor or (args.rerank and args.rerank_epochs > 0):
-        fit_q = encode(model, tokenizer, query_tokens[0], args, device, "validation fit queries")
+        fit_q = encode(model, tokenizer, query_tokens[0], args, device, "validation fit queries",
+                       enc_cache("val_fit", val_source))
 
     # ---- channels that only exist for training products, validated on a proxy split
     seen_names = (["neighbor"] if args.neighbor else []) + (["meta_seen"] if args.meta else [])
@@ -763,12 +827,15 @@ def run(args):
             q_tok = tokenize_reviews(tokenizer, q_groups, args.query_length, cfg["query_prefix"])
             px = {"groups": q_groups, "texts": [" ".join(g) for g in q_groups], "gold": gold_split,
                   "seen": seen, "known_items": gold_split[seen_rows],
-                  "base_q": encode(base_model, tokenizer, q_tok, args, device, f"proxy {label} (pretrained)"),
-                  "val_q": encode(model, tokenizer, q_tok, args, device, f"proxy {label}")}
+                  "base_q": encode(base_model, tokenizer, q_tok, args, device, f"proxy {label} (pretrained)",
+                                   enc_cache(f"proxy_{label}_pre", args.model)),
+                  "val_q": encode(model, tokenizer, q_tok, args, device, f"proxy {label}",
+                                  enc_cache(f"proxy_{label}", val_source))}
             if args.neighbor:
                 k_tok = tokenize_reviews(tokenizer, [reviews({"reviews": raw}) for raw in k_raw],
                                          args.query_length, cfg["query_prefix"])
-                px["known_q"] = (encode(model, tokenizer, k_tok, args, device, f"proxy {label} known reviews")
+                px["known_q"] = (encode(model, tokenizer, k_tok, args, device, f"proxy {label} known reviews",
+                                        enc_cache(f"proxy_{label}_known_sf{args.seen_fraction:g}", val_source))
                                  if k_tok else fit_q[:0])
             if args.meta:
                 px["stats"], px["known_stats"] = review_stats(q_raw), review_stats(k_raw)
@@ -791,7 +858,8 @@ def run(args):
 
             px["pools"], px["z"] = build_pools(channel_fn(px["texts"], px["base_q"], px["val_q"], base_docs,
                                                           val_docs, category, neighbor_fn),
-                                               len(px["gold"]), names_px, log=log)
+                                               len(px["gold"]), names_px, log=log,
+                                               checkpoint=pool_ckpt(f"proxy_{label}_sf{args.seen_fraction:g}_{'_'.join(names_px)}"))
             if args.meta:
                 st = px["stats"]
                 ki = np.concatenate([gold_fit, px["known_items"]])
@@ -840,6 +908,7 @@ def run(args):
             f"(seen gold {hp['seen_off']:.4f} -> {hp['seen_on']:.4f}, unseen gold {hp['unseen_off']:.4f} -> {hp['unseen_on']:.4f})")
 
     reranker, rerank_info, extra, stage_gbdt = None, {}, None, None
+    ar_aux = {"setup_s": round(time.time() - run_began, 1)}
     stage_choice = stage_base = stage_base_choice = None
     stage_weights, stage_seen = None, {n: 0.0 for n in seen_names}
     if args.rerank:
@@ -847,8 +916,11 @@ def run(args):
             r = Reranker(source, device, args)
             return r.to_bf16() if args.rerank_bf16 else r
 
+        ce_sfx = cache_suffix("ce", fingerprint(budget_tokens, Reranker.products, Reranker.logits, clean, reviews,
+                                                 metadata, args.rerank_query_length, args.rerank_product_length))
+
         def ce_cache(label, source):
-            return args.output / "ce" / f"{label}_{slug(source)}"
+            return args.output / "ce" / f"{label}_{slug(source)}{ce_sfx}"
 
         log(f"Preparing reranker {args.rerank_model}...")
         reranker = make_reranker(args.rerank_model)
@@ -1167,6 +1239,19 @@ def run(args):
                         hits_file.update({f"{name(c)}_{a}_holdout": h for a, h in r["holdout_hits"].items()})
                         hits_file.update({f"{name(c)}_{a}_tunecv": h for a, h in r["cv_hits"].items()})
                     np.savez(args.output / "stage_hits.npz", **hits_file)
+                    if args.ar_dump:
+                        if [r["query_id"] for r in hold] != [r["query_id"] for r in bench.splits(train)[2]]:
+                            raise ValueError("holdout split differs from autoresearch/bench.py")
+                        ar_aux.update({"tune_cv_J": j_cv[chosen], "baseline_tune_cv_J": j_cv[baseline],
+                                       "chosen_depth": chosen[0], "chosen_seen": chosen[1],
+                                       "chosen_variant": args.stage_variants.index(chosen[2]),
+                                       "linear_tune_J": J(lin[("real", "tune")], lin[("seen", "tune")]),
+                                       "n_configs": len(results)})
+                        for c, r in results.items():
+                            ar_aux[f"cfg.{name(c)}.tune_J"] = j_cv[c]
+                        for key, cc in ceilings[chosen[:2]].items():
+                            ar_aux[f"ceiling.{key}"] = cc
+                        ar_dump_preds(args.ar_dump, hold, results[chosen]["holdout_top"], item_ids, ar_aux)
 
                     cv, hold_r = results[chosen]["cv"], results[chosen]["holdout"]
                     g_r, g_s = cv["real"], cv["seen"]
@@ -1271,7 +1356,7 @@ def run(args):
         final_source = full_dir
     else:
         final_source = checkpoint if trains_val else val_source
-    final_tag = slug(final_source)
+    final_tag = slug(final_source) + enc_sfx
     final_cache = args.output / "cache"
 
     if args.category:
@@ -1335,7 +1420,11 @@ def run(args):
     log("Scoring test queries...")
     pools, z = build_pools(channel_fn(texts[3], base_q[2], test_q, base_docs, final_docs, category,
                                       neighbor),
-                           len(test), names_test, checkpoint=args.output / f"pools_test_{final_tag}",
+                           len(test), names_test, checkpoint=args.output / ("pools_test_" + final_tag + cache_suffix(
+                               "pools_test", fingerprint(build_pools, zscore_rows, top, LexicalIndex, CategoryModel,
+                                                         dense_scores, clean, POOLS_VERSION, args.bm25_k1, args.bm25_b,
+                                                         args.category, enc_fp, args.model, str(final_source),
+                                                         names_test))),
                            log=log)
     names_test_all = list(names_test)
     if args.meta:
@@ -1429,6 +1518,13 @@ def run(args):
             variants[f"variant_neighbor_w{w:g}"] = with_neighbor
         for name, scores in variants.items():
             save_csv(args.output / f"{name}.csv", test, top_items(pools, scores), item_ids)
+    if args.ar_dump and not args.quick:
+        if not (Path(args.ar_dump) / "aux.json").exists():
+            raise RuntimeError("--ar-dump needs the learned final stage (--stage-model gbdt) to write predictions")
+        shutil.copy(args.output / f"{args.student_id}_final.csv", Path(args.ar_dump) / "test_final.csv")
+        aux = json.loads((Path(args.ar_dump) / "aux.json").read_text())
+        aux.update({"runtime_s": round(time.time() - run_began, 1), "n_test": len(test)})
+        (Path(args.ar_dump) / "aux.json").write_text(json.dumps(aux, allow_nan=False))
     metrics.update({"final_model": str(final_source), "selected_method": selected,
                     "reranker": rerank_info, "test_fusion_weights": weights_test,
                     "training_product_channels": seen_info})
@@ -1517,6 +1613,12 @@ def main():
                         help="Learned final stage: comma-separated numbers of training-product candidates "
                              "(the first N of the --seen-candidates then --seen-known-candidates extras) "
                              "compared on tune, e.g. 10,20; the first is the baseline (default: all).")
+    parser.add_argument("--pool-cache", type=Path, default=None,
+                        help="Shared cache for validation encodings and candidate pools (keys include code/setting "
+                             "fingerprints); used only when the validation model is not trained in the run.")
+    parser.add_argument("--ar-dump", type=Path, default=None,
+                        help="Autoresearch harness: write holdout predictions (preds/*.npz), aux.json and "
+                             "test_final.csv to this folder for the locked scorer.")
     parser.add_argument("--stage-variant-min-gain", type=float, default=0.003,
                         help="Tune(CV) J gain over the baseline configuration needed to choose another one.")
     parser.add_argument("--rerank-weights", action="store_true",
