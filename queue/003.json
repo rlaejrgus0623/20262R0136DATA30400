@@ -1,0 +1,13 @@
+{
+ "id": "003",
+ "commit": "992f2c774a56546c7597ece6ad3b113bfdaaac9a",
+ "entry": "exp/run.sh",
+ "args": [
+  "--stage-seed",
+  "44"
+ ],
+ "timeout_min": 120,
+ "compare_to": "001",
+ "note": "noise calibration: final-stage seed 44",
+ "submitted_epoch": 1796707900
+}
