@@ -39,7 +39,15 @@ for p in "$AR_CACHE"/pools/pools_test_*; do
   [ -d "$p" ] && ln -sfn "$p" "$OUT/$(basename "$p")"
 done
 
-FULL=$(python -c "import json; print(json.load(open('outputs_v2/metrics.json'))['final_model'])")
+# v2's selected all-data bi-encoder (metrics.json may be missing from model backups: v6-v10 used full_model)
+if [ -f outputs_v2/metrics.json ]; then
+  FULL=$(python -c "import json; print(json.load(open('outputs_v2/metrics.json'))['final_model'])")
+else
+  FULL=outputs_v2/full_model
+fi
+for m in outputs_v2/finetuned_model "$FULL" outputs_v4/reranker outputs_v5/reranker_full outputs_v3b/reranker; do
+  [ -d "$m" ] || { echo "missing model folder: $m" >&2; exit 3; }
+done
 python retrieval.py --data data --student-id "$SID" \
   --init-model outputs_v2/finetuned_model --epochs 0 --predict-from "$FULL" \
   --neighbor --meta --era-knn --stage-model gbdt --seen-candidates 10 \
