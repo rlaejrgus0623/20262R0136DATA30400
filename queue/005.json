@@ -1,0 +1,10 @@
+{
+ "id": "005",
+ "commit": "6b7c2f2e51fa246d72dcf2a90b2b6f46e3677f1a",
+ "entry": "exp/run.sh",
+ "args": [],
+ "timeout_min": 720,
+ "compare_to": null,
+ "note": "baseline: v10 configuration through the harness; first run computes all caches (new AWS account)",
+ "submitted_epoch": 1796712347
+}
