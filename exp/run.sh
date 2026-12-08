@@ -8,7 +8,7 @@
 # Nothing here may print or copy review text: the run log stays on the data machine, and only the
 # firewall-checked numbers go back.
 #
-# Current experiment: the v10 configuration (Kaggle 0.83805) through the harness = the baseline.
+# Current experiment: v10 without the MiniLM second reranker (unrecorded training settings).
 set -euo pipefail
 : "${AR_OUT:?}" "${AR_CACHE:?}" "${AR_PROJECT:?}"
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
@@ -44,7 +44,7 @@ python retrieval.py --data data --student-id "$SID" \
   --init-model outputs_v2/finetuned_model --epochs 0 --predict-from "$FULL" \
   --neighbor --meta --era-knn --stage-model gbdt --seen-candidates 10 \
   --rerank --rerank-model outputs_v4/reranker --rerank-epochs 0 --rerank-bf16 --rerank-depth 100 \
-  --rerank-test-model outputs_v5/reranker_full --rerank-extra outputs_v3b/reranker --rerank-weights \
+  --rerank-test-model outputs_v5/reranker_full --rerank-weights \
   --stage-depths 100 --stage-variants gbdt_bag+x \
   --cache-dir "$AR_CACHE/e5" --pool-cache "$AR_CACHE/pools" --output "$OUT" --ar-dump "$AR_OUT" "$@"
 
