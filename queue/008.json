@@ -1,0 +1,10 @@
+{
+ "id": "008",
+ "commit": "0a0e574ce433083120a4519d80c18e2a95b9e624",
+ "entry": "exp/run.sh",
+ "args": [],
+ "timeout_min": 180,
+ "compare_to": "005",
+ "note": "simplification: drop the MiniLM second reranker (settings unrecorded); keep if |dJ| within noise",
+ "submitted_epoch": 1796712358
+}
