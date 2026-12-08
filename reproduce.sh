@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# Reproduce the final submission from the provided data, end to end.
+#
+#   bash reproduce.sh <STUDENT_ID> [DATA_DIR]
+#   MODELS_ONLY=1 bash reproduce.sh <STUDENT_ID>   # skip training, use downloaded models (see README)
+#
+# Stages (L4 GPU, approximate):
+#   1. bi-encoder round 1: Contriever + BM25 hard negatives            -> outputs_e5/   (~3 h)
+#   2. bi-encoder round 2: model-mined hard negatives                 -> outputs_v2/   (~2 h)
+#   3. ELECTRA cross-encoder trained on the fit split (epochs on tune) -> outputs_v4/   (~3.5 h)
+#   4. ELECTRA cross-encoder trained on all labelled queries           -> outputs_v5/   (~3 h)
+#   5. (USE_MINILM=1) MiniLM cross-encoder, second reranker feature    -> outputs_v3b/  (~1 h)
+#   6. final: candidates from 5 channels + era, reranking depth 100, learned final stage
+#      (bagged gradient-boosted trees + candidate-relative features)  -> outputs_final/<ID>_final.csv (~6-8 h)
+# A stage is skipped when its output already exists, so an interrupted run resumes.
+# Seeds are fixed in retrieval.py (random, numpy, torch, torch.cuda = 42); GPU arithmetic can still
+# make scores differ slightly from run to run.
+set -euo pipefail
+
+STUDENT_ID=${1:?usage: bash reproduce.sh STUDENT_ID [DATA_DIR]}
+DATA=${2:-data}
+USE_MINILM=${USE_MINILM:-1}
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+export OMP_NUM_THREADS=${OMP_NUM_THREADS:-4}
+
+for f in catalog.json train_gold.json test_queries.json; do
+  [ -f "$DATA/$f" ] || { echo "missing $DATA/$f"; exit 1; }
+done
+have_model() { [ -f "$1/model.safetensors" ]; }
+
+if [ -z "${MODELS_ONLY:-}" ]; then
+  if ! have_model outputs_e5/full_model; then
+    echo "[1/6] bi-encoder round 1"
+    python retrieval.py --data "$DATA" --student-id "$STUDENT_ID" \
+      --negatives bm25 --hard-negatives 1 --epochs 3 --learning-rate 2e-5 --no-category \
+      --cache-dir outputs_e5/cache --output outputs_e5 > reproduce_stage1.log 2>&1
+  fi
+  if ! have_model outputs_v2/full_model; then
+    echo "[2/6] bi-encoder round 2"
+    python retrieval.py --data "$DATA" --student-id "$STUDENT_ID" \
+      --init-model outputs_e5/finetuned_model --init-full-model outputs_e5/full_model \
+      --negatives model --hard-negatives 2 --epochs 2 --learning-rate 1e-5 --grad-checkpointing \
+      --cache-dir outputs_e5/cache --output outputs_v2 > reproduce_stage2.log 2>&1
+  fi
+fi
+if [ -f outputs_v2/metrics.json ]; then
+  FULL=$(python -c "import json; print(json.load(open('outputs_v2/metrics.json'))['final_model'])")
+else
+  FULL=outputs_v2/full_model
+fi
+
+if [ -z "${MODELS_ONLY:-}" ]; then
+  if ! have_model outputs_v4/reranker; then
+    echo "[3/6] ELECTRA reranker on the fit split"
+    python retrieval.py --data "$DATA" --student-id "$STUDENT_ID" \
+      --init-model outputs_v2/finetuned_model --epochs 0 --predict-from "$FULL" \
+      --rerank --rerank-model cross-encoder/ms-marco-electra-base --rerank-epochs 3 --rerank-group 16 \
+      --rerank-batch 4 --rerank-lr 2e-5 --rerank-grad-checkpointing \
+      --cache-dir outputs_e5/cache --output outputs_v4 > reproduce_stage3.log 2>&1
+  fi
+  if ! have_model outputs_v5/reranker_full; then
+    echo "[4/6] ELECTRA reranker on all labelled queries"
+    EPOCHS=$(python -c "import json; print(json.load(open('outputs_v4/metrics.json'))['reranker']['epoch'])")
+    python retrieval.py --data "$DATA" --student-id "$STUDENT_ID" \
+      --init-model outputs_v2/finetuned_model --epochs 0 --predict-from "$FULL" --neighbor \
+      --rerank --rerank-model outputs_v4/reranker --rerank-epochs 0 \
+      --rerank-group 16 --rerank-batch 4 --rerank-lr 2e-5 --rerank-grad-checkpointing \
+      --rerank-full --rerank-full-from cross-encoder/ms-marco-electra-base --rerank-full-epochs "$EPOCHS" \
+      --cache-dir outputs_e5/cache --output outputs_v5 > reproduce_stage4.log 2>&1
+  fi
+  if [ "$USE_MINILM" = 1 ] && ! have_model outputs_v3b/reranker; then
+    echo "[5/6] MiniLM reranker (second reranker feature)"
+    python retrieval.py --data "$DATA" --student-id "$STUDENT_ID" \
+      --init-model outputs_v2/finetuned_model --epochs 0 --predict-from "$FULL" \
+      --rerank --rerank-model cross-encoder/ms-marco-MiniLM-L6-v2 --rerank-epochs 2 --rerank-group 8 \
+      --rerank-batch 8 --rerank-lr 3e-5 --cache-dir outputs_e5/cache --output outputs_v3b > reproduce_stage5.log 2>&1
+  fi
+fi
+
+EXTRA=()
+[ "$USE_MINILM" = 1 ] && EXTRA=(--rerank-extra outputs_v3b/reranker)
+echo "[6/6] final predictions"
+python retrieval.py --data "$DATA" --student-id "$STUDENT_ID" \
+  --init-model outputs_v2/finetuned_model --epochs 0 --predict-from "$FULL" \
+  --neighbor --meta --era-knn --stage-model gbdt --seen-candidates 10 \
+  --rerank --rerank-model outputs_v4/reranker --rerank-epochs 0 --rerank-bf16 --rerank-depth 100 \
+  --rerank-test-model outputs_v5/reranker_full ${EXTRA[@]+"${EXTRA[@]}"} --rerank-weights \
+  --stage-depths 100 --stage-variants gbdt_bag+x \
+  --cache-dir outputs_e5/cache --output outputs_final > reproduce_final.log 2>&1
+python check_submission.py "outputs_final/${STUDENT_ID}_final.csv" --data "$DATA"
+echo "Done: outputs_final/${STUDENT_ID}_final.csv"
