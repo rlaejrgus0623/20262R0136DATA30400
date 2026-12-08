@@ -1,0 +1,10 @@
+{
+ "id": "001",
+ "commit": "992f2c774a56546c7597ece6ad3b113bfdaaac9a",
+ "entry": "exp/run.sh",
+ "args": [],
+ "timeout_min": 150,
+ "compare_to": null,
+ "note": "baseline: v10 configuration through the harness (depth 100, gbdt_bag+x, seen 10)",
+ "submitted_epoch": 1796707893
+}
