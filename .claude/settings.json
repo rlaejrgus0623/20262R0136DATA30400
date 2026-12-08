@@ -1,0 +1,14 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(./data/**)",
+      "Read(**/train_gold.json)",
+      "Read(**/test_queries.json)",
+      "Read(**/catalog.json)",
+      "Read(**/case_study.txt)",
+      "Read(**/run.log)",
+      "Bash(kaggle competitions download:*)",
+      "Bash(kaggle datasets download:*)"
+    ]
+  }
+}

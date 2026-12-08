@@ -186,8 +186,11 @@ class Worker:
 
     def gpu_sampler(self, stop, peak):
         while not stop.is_set():
-            r = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
-                               capture_output=True, text=True)
+            try:
+                r = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+                                   capture_output=True, text=True)
+            except OSError:
+                return  # no nvidia-smi on this machine
             if r.returncode == 0:
                 try:
                     peak[0] = max(peak[0], max(int(x) for x in r.stdout.split()))

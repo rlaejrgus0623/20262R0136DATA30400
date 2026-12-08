@@ -1201,6 +1201,7 @@ def run(args):
                             for v in args.stage_variants:
                                 c = (d, m, v)
                                 cfg, use_x = parse_stage_variant(v)
+                                cfg = dict(cfg, seed=args.stage_seed)
                                 if use_x not in built:
                                     built[use_x] = {key: make_part(ing, d, m, use_x) for key, ing in ingredients.items()}
                                 parts = built[use_x]
@@ -1251,6 +1252,16 @@ def run(args):
                             ar_aux[f"cfg.{name(c)}.tune_J"] = j_cv[c]
                         for key, cc in ceilings[chosen[:2]].items():
                             ar_aux[f"ceiling.{key}"] = cc
+                        # where the gold product ends up (numbers only): R@k per part, and real R@10 by
+                        # review-length quartile (total characters of the 5 reviews)
+                        for part, ranks in results[chosen]["holdout_rank"].items():
+                            for kk in (1, 3, 5, 10, 20, 30, 50, 100):
+                                ar_aux[f"rank.{part}.r{kk}"] = float(np.mean(ranks <= kk))
+                        lengths = np.array([sum(len(x) for x in g) for g in review_groups[2]])
+                        quart = np.digitize(lengths, np.quantile(lengths, [0.25, 0.5, 0.75]))
+                        real_hit = results[chosen]["holdout_hits"]["real"]
+                        for qq in range(4):
+                            ar_aux[f"real_r10_len_q{qq + 1}"] = float(real_hit[quart == qq].mean())
                         ar_dump_preds(args.ar_dump, hold, results[chosen]["holdout_top"], item_ids, ar_aux)
 
                     cv, hold_r = results[chosen]["cv"], results[chosen]["holdout"]
@@ -1286,6 +1297,7 @@ def run(args):
 
                     def refit(c):
                         cfg, use_x = parse_stage_variant(c[2])
+                        cfg = dict(cfg, seed=args.stage_seed)
                         parts = {key: make_part(ing, c[0], c[1], use_x) for key, ing in ingredients.items()}
                         model = StageModel(**cfg).fit([(p["X"], p["items"], p["gold"], share(a) / 2)
                                                        for (a, b), p in parts.items()])
@@ -1619,6 +1631,8 @@ def main():
     parser.add_argument("--ar-dump", type=Path, default=None,
                         help="Autoresearch harness: write holdout predictions (preds/*.npz), aux.json and "
                              "test_final.csv to this folder for the locked scorer.")
+    parser.add_argument("--stage-seed", type=int, default=SEED,
+                        help="Seed of the learned final stage (vary only to measure seed noise).")
     parser.add_argument("--stage-variant-min-gain", type=float, default=0.003,
                         help="Tune(CV) J gain over the baseline configuration needed to choose another one.")
     parser.add_argument("--rerank-weights", action="store_true",
