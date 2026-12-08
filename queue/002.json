@@ -6,7 +6,7 @@
   "--stage-seed",
   "43"
  ],
- "timeout_min": 120,
+ "timeout_min": 180,
  "compare_to": "001",
  "note": "noise calibration: final-stage seed 43",
  "submitted_epoch": 1796707896
