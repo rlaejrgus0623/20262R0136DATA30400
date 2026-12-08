@@ -32,9 +32,9 @@ Incumbent at start: v10 (Kaggle public 0.83805; previous holdout J 0.7523, real 
    evaluation needs the user's approval and starts a new segment.
 5. **The human submits to Kaggle.** The agent prepares candidate files on the data machine and reports.
 6. **Reproducibility.** Seeds fixed as the course requires (`random`, `numpy`, `torch`,
-   `torch.cuda.manual_seed_all` = 42). Every experiment is a commit tagged `arx/<id>`. The final solution
+   `torch.cuda.manual_seed_all` = 42). Every experiment is a commit kept on branch `ar/exp/<id>`. The final solution
    must run end to end from `reproduce.sh` without modification.
-7. **Preserve the best.** `best-v10-0.83805` and every kept commit stay; never rewrite published history,
+7. **Preserve the best.** `v10-depth-stage` (v10, Kaggle 0.83805) and every kept commit stay; never rewrite published history,
    never push to `main` or `kaggle-*`.
 
 ## Budget and stopping

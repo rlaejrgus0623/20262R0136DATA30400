@@ -19,7 +19,7 @@ reproduction and the final run). Timeouts: tier A 45 min, B 150 min, C 360 min.
 
 ## How to run
 Agent: commit → `python autoresearch/client.py submit --compare-to <id> --timeout <min> --note "..."` →
-`client.py status/result`. Worker (SageMaker): `autoresearch/worker.py` from tag `ar-worker-v1`, entry
+`client.py status/result`. Worker (SageMaker): `autoresearch/worker.py` from branch `ar/worker`, entry
 `exp/run.sh` with AR_* paths; caches shared in `$AR_CACHE` (seeded from outputs_v10).
 
 ## Files in scope
@@ -27,7 +27,7 @@ retrieval.py, ranking.py, exp/*, new modules, run scripts, README (documentation
 
 ## Off limits
 Locked (sha256 prefix at start): bench.py 41099797ac538db1, evaluate.py 7ba426c77f4233d4,
-firewall.py c9c589751fe6f06c, worker.py 93033d2b2de42a2d. Data files, split/proxy definition, J weights.
+firewall.py c9c589751fe6f06c, worker.py 727c202186d03fce. Data files, split/proxy definition, J weights.
 No review text to any LLM, no external data, no LLM API calls, no Kaggle submissions by the agent.
 
 ## Constraints

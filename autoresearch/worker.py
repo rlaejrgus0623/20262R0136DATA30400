@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """LOCKED air-gapped experiment worker for the data machine (SageMaker). Do not edit during research.
 
-The agent never gets a shell on this machine. It pushes an experiment commit (tag arx/<id>) and a
+The agent never gets a shell on this machine. It pushes an experiment commit (branch ar/exp/<id>) and a
 request file queue/<id>.json to branch ar/queue. For each request this worker
   1. checks out the commit into its own worktree (code only),
   2. runs the entry script with a timeout; data/artifact/cache paths come in AR_* variables,
@@ -204,7 +204,7 @@ class Worker:
         if out.exists():
             out.rename(out.with_name(f"{rid}.old{int(time.time())}"))
         out.mkdir(parents=True)
-        git("fetch", "-q", "origin", f"+refs/tags/arx/{rid}:refs/tags/arx/{rid}", check=False)
+        git("fetch", "-q", "origin", f"+refs/heads/ar/exp/{rid}:refs/remotes/origin/ar/exp/{rid}", check=False)
         if git("cat-file", "-t", commit, check=False) != "commit":
             git("fetch", "-q", "origin", commit, check=False)
         if work.exists():

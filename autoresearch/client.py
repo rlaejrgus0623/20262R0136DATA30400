@@ -6,8 +6,8 @@
     python autoresearch/client.py result 007               # the validated numeric result, if done
     python autoresearch/client.py status                   # worker heartbeat + table of all results
 
-`submit` tags the commit as arx/<id> (so every result maps to an immutable, fetchable snapshot),
-pushes the tag, and appends queue/<id>.json to ar/queue.
+`submit` pushes the commit as branch ar/exp/<id> (so every result maps to a fetchable snapshot that is
+never rewritten) and appends queue/<id>.json to ar/queue.
 """
 import argparse
 import json
@@ -75,8 +75,7 @@ def submit(args):
     commit = git("rev-parse", args.commit)
     if git("status", "--porcelain", "--untracked-files=no", check=False) and args.commit == "HEAD":
         sys.exit("uncommitted changes: commit the experiment first")
-    git("tag", f"arx/{rid}", commit)
-    push(f"refs/tags/arx/{rid}")
+    push(f"{commit}:refs/heads/ar/exp/{rid}")
     req = {"id": rid, "commit": commit, "entry": args.entry, "args": shlex.split(args.args or ""),
            "timeout_min": args.timeout, "compare_to": args.compare_to, "note": args.note[:300],
            "submitted_epoch": int(time.time())}

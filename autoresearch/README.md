@@ -13,7 +13,7 @@ SageMaker에 직접 접근하지 않습니다.
 
 ```
 에이전트 (데이터 없음)                      GitHub (비공개 저장소)                 SageMaker (데이터 있음)
- 코드 수정 → commit, tag arx/<id> ──────▶  ar/queue: queue/<id>.json  ──────▶  worker.py: 코드만 체크아웃해 실행
+ 코드 수정 → commit → ar/exp/<id> ──────▶  ar/queue: queue/<id>.json  ──────▶  worker.py: 코드만 체크아웃해 실행
                                                                               ↓ 잠긴 evaluate.py로 채점
  숫자 결과만 읽음 ◀──────────────────────  ar/results: results/<id>.json ◀──  firewall.py: 숫자·버전·오류 위치만 통과
 ```
