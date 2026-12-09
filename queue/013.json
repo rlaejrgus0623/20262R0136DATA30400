@@ -1,0 +1,13 @@
+{
+ "id": "013",
+ "commit": "2498ee5598496ec3e9febe62f6d22e59f88b7c71",
+ "entry": "exp/run.sh",
+ "args": [
+  "--rerank2-topk",
+  "50"
+ ],
+ "timeout_min": 180,
+ "compare_to": "010",
+ "note": "variant: second-pass reranker scores the top-50 instead of top-30 (gold in ranks 31-50: 3.9%)",
+ "submitted_epoch": 1796828985
+}
