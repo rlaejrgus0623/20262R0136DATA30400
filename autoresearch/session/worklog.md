@@ -59,3 +59,17 @@ Caution: tune CV J did not move (0.7507 → 0.7497) while holdout improved; conf
 (run 011) before building on it. Cost: training 143 min (longer than the 60 min estimate), total 257 min.
 Model and scores are cached (key in pool cache), so final-stage-only follow-ups are cheap.
 Decision: keep (rule satisfied); --rerank2 becomes the default in exp/run.sh.
+
+## Run 011 — confirmation of 010 with stage seed 43 — J 0.7556 vs 006 (baseline seed 43): dJ +0.0055, p 0.022
+Real +0.85%p (won/lost 38/21, sign p 0.036). The second-pass gain holds under a different final-stage seed
+(010: +0.49%p, p 0.044) → the 010 improvement is real, not seed luck. (Logged as a confirmation, not a
+new incumbent.)
+
+## Run 012 — incumbent + TextMatcher — discard for now — J 0.7584 (dJ +0.0022 vs 010, p 0.20)
+Real 0.7505 → 0.7545 (won/lost 29/21), seen flat; R@1 0.385 → 0.400 again (as in 009). Two weak positives
+(009: +0.09%p alone, 012: +0.22%p on top of the second pass). Above 0.0015 but the bootstrap p (0.20) fails
+the rule → confirm with stage seed 43 (vs 011) before adopting.
+
+## Run 013 — second pass on the top-50 — discard — J 0.7557 (dJ −0.0005)
+Ranks 31–50 hold only 3.9% of real golds; scoring them added noise (seen −0.35, unseen +0.85) and cost
+83 min. The top-30 cut-off stays.
