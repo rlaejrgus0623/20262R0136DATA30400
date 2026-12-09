@@ -32,3 +32,18 @@ Lesson: ranking among close candidates, not recall, is the bottleneck (R@1 0.39)
 ## Runs 006, 007 — noise calibration (stage seeds 43, 44)
 J 0.7501 and 0.7516 (005: 0.7514). Seed noise: sd 0.0008 → noise floor 0.0008; keep threshold
 dJ > 0.0015 (program.md) with bootstrap p ≤ 0.10. Paired p vs 005: 0.79 and 0.46 (as expected for noise).
+
+## Run 008 — drop the MiniLM second reranker — discard — J 0.7488 (dJ −0.0025, p 0.82)
+Hypothesis: MiniLM adds nothing (linear weight 0 in v6), so removing it simplifies reproduction (its
+training settings are unrecorded). Result: J −0.25%p (real −0.3, seen −0.2, unseen +0.4; real queries
+won/lost 34/40); larger than the noise floor, so the simplification rule does not apply. In the GBDT the
+second reranker's scores carry information the linear stage could not use. Decision: keep MiniLM;
+reproduce.sh retrains it with the recorded v3 settings (approximation of v3b, documented).
+
+## Run 009 — TextMatcher features — discard — J 0.7523 (dJ +0.0009, p 0.34)
+Hypothesis: explicit evidence (title/text IDF overlap, brand, numbers, colours, gaps) separates
+same-category look-alikes. Result: tune CV +0.38%p but holdout only +0.09%p; real R@10 unchanged
+(won/lost 23/23); R@1 0.388→0.398 and R@3 0.552→0.562 improved, R@10–R@50 flat. Interpretation: the
+lexical evidence is largely already in BM25/char channels and the reranker; it sharpens the very top
+but does not move golds across the top-10 boundary. Lesson: lexical attribute features are not where
+the remaining loss is; the 11–30 band needs a stronger cross-encoder signal (→ run 010).
