@@ -1,0 +1,13 @@
+{
+ "id": "011",
+ "commit": "2498ee5598496ec3e9febe62f6d22e59f88b7c71",
+ "entry": "exp/run.sh",
+ "args": [
+  "--stage-seed",
+  "43"
+ ],
+ "timeout_min": 90,
+ "compare_to": "006",
+ "note": "confirmation: incumbent (second-pass reranker) with stage seed 43, paired vs baseline seed 43 (006)",
+ "submitted_epoch": 1796828976
+}
