@@ -1,0 +1,12 @@
+{
+ "id": "009",
+ "commit": "d7b922120e4de5102db59bbeba529f39bf9de3a6",
+ "entry": "exp/run.sh",
+ "args": [
+  "--stage-text"
+ ],
+ "timeout_min": 180,
+ "compare_to": "005",
+ "note": "family A: TextMatcher features in the final stage (title/text overlap, brand, numbers, colours, gaps) to separate same-category look-alikes",
+ "submitted_epoch": 1796804151
+}
