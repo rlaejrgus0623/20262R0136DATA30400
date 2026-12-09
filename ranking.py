@@ -554,6 +554,64 @@ def stage_extra(F, feat_names, items, top=10):
     return np.stack(cols, axis=2).astype(np.float32)
 
 
+TOKEN_RE = re.compile(r"[a-z0-9]+(?:\.[0-9]+)?")
+COLORS = frozenset("""black white red blue green yellow orange purple pink brown gray grey silver gold beige
+ivory navy teal turquoise maroon burgundy tan khaki olive cream charcoal bronze copper rose clear""".split())
+TEXT_NAMES = ("title_overlap", "text_overlap", "store_match", "number_match", "color_match", "color_conflict",
+              "gap_title_overlap", "gap_text_overlap", "rank_title_overlap")
+
+
+class TextMatcher:
+    """Fine-grained evidence that separates look-alike products of the same category (most v10 errors):
+    IDF-weighted overlap of review words with the candidate's title and whole text, brand (store) named in
+    the reviews, numbers (sizes, counts, model numbers) and colours mentioned in the reviews and present
+    in (or contradicted by) the product text, plus each overlap's gap to the best candidate and its rank.
+    Computed for candidates only, on the data machine; the features are numbers."""
+
+    def __init__(self, fields, max_text_tokens=400):
+        self.title, self.text, self.store = [], [], []
+        df = {}
+        for title, store, features, description in fields:
+            t = set(TOKEN_RE.findall(title.lower()))
+            x = set(TOKEN_RE.findall(" ".join((title, store, features, description)).lower())[:max_text_tokens])
+            self.title.append(t)
+            self.text.append(x)
+            self.store.append({w for w in TOKEN_RE.findall(store.lower()) if len(w) >= 3})
+            for w in x:
+                df[w] = df.get(w, 0) + 1
+        n = len(fields)
+        self.idf = {w: float(np.log((n + 1) / (c + 0.5))) for w, c in df.items()}
+
+    def features(self, groups, items):
+        n, k = items.shape
+        out = np.zeros((n, k, len(TEXT_NAMES)), dtype=np.float32)
+        for r in range(n):
+            words = set(TOKEN_RE.findall(" ".join(groups[r]).lower()))
+            w_idf = {w: self.idf.get(w, 0.0) for w in words}
+            mass = sum(w_idf.values()) or 1.0
+            nums = {w for w in words if w[0].isdigit()}
+            cols = words & COLORS
+            for c in range(k):
+                i = items[r, c]
+                if i < 0:
+                    continue
+                title, text = self.title[i], self.text[i]
+                p_cols = text & COLORS
+                out[r, c, 0] = sum(w_idf[w] for w in words & title) / mass
+                out[r, c, 1] = sum(w_idf[w] for w in words & text) / mass
+                out[r, c, 2] = float(bool(self.store[i] & words))
+                out[r, c, 3] = len(nums & text) / len(nums) if nums else 0.0
+                out[r, c, 4] = len(cols & p_cols) / len(cols) if cols else 0.0
+                out[r, c, 5] = len(p_cols - cols) / len(p_cols) if (cols and p_cols) else 0.0
+        valid = items >= 0
+        for j, src in ((6, 0), (7, 1)):
+            x = np.where(valid, out[..., src], -np.inf)
+            out[..., j] = np.where(valid, out[..., src] - x.max(axis=1, keepdims=True), 0.0)
+        x = np.where(valid, out[..., 0], -np.inf)
+        out[..., 8] = np.argsort(np.argsort(-x, axis=1, kind="stable"), axis=1) / max(k - 1, 1)
+        return np.where(valid[..., None], out, 0.0).astype(np.float32)
+
+
 def lookup_scores(items_src, scores_src, items_dst):
     """Scores (n, k_dst) of items_dst read from scores_src aligned with items_src; every valid
     destination item must be among that row's source items. Padding (-1) -> -inf."""

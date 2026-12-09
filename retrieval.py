@@ -28,7 +28,7 @@ from transformers import (AutoModel, AutoModelForSequenceClassification, AutoTok
 
 from autoresearch import bench
 from ranking import (META_COMPONENTS, STAT_NAMES, CategoryModel, EraModel, LexicalIndex, SeenMatch,
-                     StageModel, append_channel, extra_candidates, clean, top, zscore_rows, pool_values, query_context, union_candidates,
+                     StageModel, TextMatcher, append_channel, extra_candidates, clean, top, zscore_rows, pool_values, query_context, union_candidates,
                      build_pools, combine_rerank, dual_softmax, evaluate_stage, gold_ranks, hit_mask,
                      lookup_scores, metadata, mine_negatives, paired, parse_stage_variant,
                      rank_report, recall_at_10, review_stats, reviews, rrf_scores, stage_extra, stage_features,
@@ -909,6 +909,7 @@ def run(args):
 
     reranker, rerank_info, extra, stage_gbdt = None, {}, None, None
     ar_aux = {"setup_s": round(time.time() - run_began, 1)}
+    text_matcher = TextMatcher(fields) if args.stage_text else None
     stage_choice = stage_base = stage_base_choice = None
     stage_weights, stage_seen = None, {n: 0.0 for n in seen_names}
     if args.rerank:
@@ -1117,7 +1118,7 @@ def run(args):
                         ingredients[("real", label)] = dict(
                             pools=pools_s, z=z_g, names=names_g, base=it, more=more, items_full=it_u,
                             ces_full=score_all(rerank_queries[idx], extra_queries[idx] if extra else None, it_u, label),
-                            gold=gold_s, known=gold_fit, ctx=q_ctx[idx])
+                            gold=gold_s, known=gold_fit, ctx=q_ctx[idx], groups=review_groups[idx])
                     for label, px in proxy.items():
                         idx = 1 if label == "tune" else 2
                         rows = splits[idx]
@@ -1138,7 +1139,8 @@ def run(args):
                         it_u = candidates(px["items"], more, k)
                         ingredients[("seen", label)] = dict(
                             pools=px["pools"], z=z_p, names=names_p, base=px["items"], more=more, items_full=it_u,
-                            ces_full=score_all(rq, rq2, it_u, f"proxy_{label}"), gold=px["gold"], known=known, ctx=ctx_p)
+                            ces_full=score_all(rq, rq2, it_u, f"proxy_{label}"), gold=px["gold"], known=known, ctx=ctx_p,
+                            groups=px["groups"])
                         if u_share > 0:
                             # the same proxy queries with nothing known about their gold: 3-review
                             # queries of both kinds, so the number of reviews tells nothing
@@ -1148,7 +1150,7 @@ def run(args):
                             ingredients[("unseen", label)] = dict(
                                 pools=px["pools"], z=z_u, names=names_p, base=px["items"], more=more_u, items_full=it_v,
                                 ces_full=score_all(rq, rq2, it_v, f"proxy_{label}"), gold=px["gold"], known=gold_fit,
-                                ctx=ctx_p)
+                                ctx=ctx_p, groups=px["groups"])
 
                     def make_part(ing, d, m, with_extra):
                         """Final-stage inputs of one part at depth d with the top m training-product
@@ -1162,6 +1164,8 @@ def run(args):
                         X = stage_matrix(F, fn, it, ing["known"], ing["ctx"])
                         if with_extra:
                             X = np.concatenate([X, stage_extra(F, fn, it)], axis=2)
+                        if text_matcher is not None:
+                            X = np.concatenate([X, text_matcher.features(ing["groups"], it)], axis=2)
                         return {"items": it, "gold": ing["gold"], "X": X}
 
                     def J(r_real, r_seen):
@@ -1506,6 +1510,8 @@ def run(args):
                 X_g = stage_matrix(F_g, fn, items_g, gold_all, ctx_test)
                 if choice["extra"]:
                     X_g = np.concatenate([X_g, stage_extra(F_g, fn, items_g)], axis=2)
+                if text_matcher is not None:
+                    X_g = np.concatenate([X_g, text_matcher.features(review_groups[3], items_g)], axis=2)
                 return top_items(items_g, model.scores(X_g, items_g))
 
             log(f"Test final stage: {stage_choice['text']}")
@@ -1631,6 +1637,9 @@ def main():
     parser.add_argument("--ar-dump", type=Path, default=None,
                         help="Autoresearch harness: write holdout predictions (preds/*.npz), aux.json and "
                              "test_final.csv to this folder for the locked scorer.")
+    parser.add_argument("--stage-text", action="store_true",
+                        help="Learned final stage: add TextMatcher features (title/text overlap, brand, numbers, colours "
+                             "and their gaps to the best candidate) to separate look-alike products.")
     parser.add_argument("--stage-seed", type=int, default=SEED,
                         help="Seed of the learned final stage (vary only to measure seed noise).")
     parser.add_argument("--stage-variant-min-gain", type=float, default=0.003,
