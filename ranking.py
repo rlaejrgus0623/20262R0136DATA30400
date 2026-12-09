@@ -612,9 +612,37 @@ class TextMatcher:
         return np.where(valid[..., None], out, 0.0).astype(np.float32)
 
 
-def lookup_scores(items_src, scores_src, items_dst):
+SECOND_PASS_NAMES = ("r2_z", "r2_rank", "r2_gap", "r2_scored")
+
+
+def top_by_score(items, scores, k):
+    """The k candidates with the highest scores per row (padding -1)."""
+    order = np.argsort(-np.where(items >= 0, scores, -np.inf), axis=1, kind="stable")[:, :k]
+    top = np.take_along_axis(items, order, axis=1)
+    top[np.take_along_axis(scores, order, axis=1) == -np.inf] = -1
+    return top
+
+
+def second_pass_features(scores):
+    """Features from a second-pass reranker that scored only some candidates (others -inf): z-score and
+    rank among the scored candidates, gap to the best, and whether the candidate was scored."""
+    scored = np.isfinite(scores)
+    s = np.where(scored, scores, np.nan)
+    mean = np.nanmean(np.where(scored.any(axis=1, keepdims=True), s, 0.0), axis=1, keepdims=True)
+    std = np.nanstd(np.where(scored.any(axis=1, keepdims=True), s, 0.0), axis=1, keepdims=True) + 1e-6
+    z = np.where(scored, (s - mean) / std, -3.0)
+    best = np.nanmax(np.where(scored.any(axis=1, keepdims=True), s, 0.0), axis=1, keepdims=True)
+    gap = np.where(scored, s - best, -10.0)
+    n_scored = np.maximum(scored.sum(axis=1, keepdims=True), 1)
+    rank = np.argsort(np.argsort(-np.where(scored, scores, -np.inf), axis=1, kind="stable"), axis=1)
+    rank = np.where(scored, rank / np.maximum(n_scored - 1, 1), 1.5)
+    return np.stack([z, rank, gap, scored.astype(np.float32)], axis=2).astype(np.float32)
+
+
+def lookup_scores(items_src, scores_src, items_dst, missing="error"):
     """Scores (n, k_dst) of items_dst read from scores_src aligned with items_src; every valid
-    destination item must be among that row's source items. Padding (-1) -> -inf."""
+    destination item must be among that row's source items (missing="error") or gets -inf
+    (missing="-inf"). Padding (-1) -> -inf."""
     out = np.full(items_dst.shape, -np.inf, dtype=np.float32)
     for r in range(len(items_dst)):
         src = items_src[r]
@@ -624,9 +652,11 @@ def lookup_scores(items_src, scores_src, items_dst):
         dst = items_dst[r]
         need = dst >= 0
         pos = np.clip(np.searchsorted(keys, dst[need]), 0, max(len(keys) - 1, 0))
-        if need.any() and (len(keys) == 0 or not np.array_equal(keys[pos], dst[need])):
+        found = (keys[pos] == dst[need]) if len(keys) else np.zeros(int(need.sum()), dtype=bool)
+        if missing == "error" and not found.all():
             raise KeyError(f"row {r}: destination candidates missing from the source candidates")
-        out[r, need] = vals[pos]
+        cols = np.nonzero(need)[0]
+        out[r, cols[found]] = vals[pos[found]] if len(keys) else out[r, cols[found]]
     return out
 
 

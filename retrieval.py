@@ -28,7 +28,7 @@ from transformers import (AutoModel, AutoModelForSequenceClassification, AutoTok
 
 from autoresearch import bench
 from ranking import (META_COMPONENTS, STAT_NAMES, CategoryModel, EraModel, LexicalIndex, SeenMatch,
-                     StageModel, TextMatcher, append_channel, extra_candidates, clean, top, zscore_rows, pool_values, query_context, union_candidates,
+                     StageModel, TextMatcher, append_channel, extra_candidates, second_pass_features, top_by_score, clean, top, zscore_rows, pool_values, query_context, union_candidates,
                      build_pools, combine_rerank, dual_softmax, evaluate_stage, gold_ranks, hit_mask,
                      lookup_scores, metadata, mine_negatives, paired, parse_stage_variant,
                      rank_report, recall_at_10, review_stats, reviews, rrf_scores, stage_extra, stage_features,
@@ -911,6 +911,7 @@ def run(args):
     ar_aux = {"setup_s": round(time.time() - run_began, 1)}
     text_matcher = TextMatcher(fields) if args.stage_text else None
     stage_choice = stage_base = stage_base_choice = None
+    stage_reranker2 = stage_r2_tag = None
     stage_weights, stage_seen = None, {n: 0.0 for n in seen_names}
     if args.rerank:
         def make_reranker(source):
@@ -1100,6 +1101,52 @@ def run(args):
                                                      cache=ce_cache(label, args.rerank_extra)))
                         return ces
 
+                    # Second-pass reranker (--rerank2): the first reranker continued on fit queries whose
+                    # negatives are the bi-encoder's top candidates of the gold's predicted category (the
+                    # look-alikes most errors pick). It scores only the top-K of the first reranker.
+                    reranker2, r2_tag = None, None
+                    if args.rerank2:
+                        r2_tag = fingerprint(train_reranker, Reranker.logits, Reranker.products, budget_tokens,
+                                             str(args.rerank2_init or args.rerank_model), args.rerank2_group,
+                                             args.rerank2_batch, args.rerank2_epochs, args.rerank2_lr,
+                                             args.rerank2_neg_depth, args.rerank_query_length,
+                                             args.rerank_product_length, str(val_source), split_fp)
+                        r2_dir = (args.pool_cache / "reranker2" / r2_tag) if args.pool_cache else args.output / "reranker2"
+                        if not (r2_dir / "model.safetensors").exists():
+                            began_r2 = time.time()
+                            q_fit = fit_q if fit_q is not None else encode(model, tokenizer, query_tokens[0], args, device,
+                                                                          "validation fit queries")
+                            dense = mine_model_negatives(q_fit, val_docs, gold_fit, device, 0, args.rerank2_neg_depth)
+                            pred = category.item_probs.argmax(axis=1) if category is not None else None
+                            c2i = {c: i for i, c in enumerate(category.classes)} if category is not None else {}
+                            negs = []
+                            for row_i, cand in enumerate(dense):
+                                if pred is not None:
+                                    g = c2i.get(fit[row_i]["category_path"], -1)
+                                    cand = np.r_[cand[pred[cand] == g], cand[pred[cand] != g]]
+                                negs.append(np.asarray(cand[:max(2 * args.rerank2_group, 16)]))
+                            a2 = argparse.Namespace(**vars(args))
+                            a2.rerank_group, a2.rerank_batch, a2.rerank_grad_checkpointing = (
+                                args.rerank2_group, args.rerank2_batch, True)
+                            r2 = Reranker(args.rerank2_init or args.rerank_model, device, a2)
+                            log(f"Training the second-pass reranker ({args.rerank2_epochs} epoch(s), group "
+                                f"{args.rerank2_group}, same-category negatives first)...")
+                            train_reranker(r2, rerank_queries[0], rerank_products, gold_fit, negs, a2,
+                                           np.random.default_rng(SEED + 7), lambda epoch: None,
+                                           epochs=args.rerank2_epochs, lr=args.rerank2_lr)
+                            r2.save(r2_dir)
+                            del r2
+                            ar_aux["rerank2_train_s"] = round(time.time() - began_r2, 1)
+                        reranker2 = make_reranker(r2_dir)
+
+                    def r2_scores(queries_tok, items_full, first_scores, label):
+                        if reranker2 is None:
+                            return None
+                        top = top_by_score(items_full, first_scores, args.rerank2_topk)
+                        sc = rerank_scores(reranker2, queries_tok, rerank_products, top, label=f"{label} (2nd pass)",
+                                           cache=args.output / "ce" / f"{label}_r2_{r2_tag}")
+                        return lookup_scores(top, sc, items_full, missing="-inf")
+
                     # Everything the final stage needs, per part, at the full rerank depth k. Reranker
                     # scores are computed once here; shallower depths (--stage-depths) only read them.
                     ingredients, lin, lin_hits = {}, {}, {}
@@ -1115,10 +1162,11 @@ def run(args):
                         lin[("real", label)] = float(lin_hits[("real", label)].mean())
                         more = seen_more(pools_s, z_g, names_g, it, gold_fit)
                         it_u = candidates(it, more, k)
+                        ces_u = score_all(rerank_queries[idx], extra_queries[idx] if extra else None, it_u, label)
                         ingredients[("real", label)] = dict(
                             pools=pools_s, z=z_g, names=names_g, base=it, more=more, items_full=it_u,
-                            ces_full=score_all(rerank_queries[idx], extra_queries[idx] if extra else None, it_u, label),
-                            gold=gold_s, known=gold_fit, ctx=q_ctx[idx], groups=review_groups[idx])
+                            ces_full=ces_u, gold=gold_s, known=gold_fit, ctx=q_ctx[idx], groups=review_groups[idx],
+                            r2_full=r2_scores(rerank_queries[idx], it_u, ces_u[0], label))
                     for label, px in proxy.items():
                         idx = 1 if label == "tune" else 2
                         rows = splits[idx]
@@ -1137,20 +1185,22 @@ def run(args):
                         ctx_p = query_context([row["reviews"][:3] for row in rows]) if use_ctx else None
                         more = seen_more(px["pools"], z_p, names_p, px["items"], known)
                         it_u = candidates(px["items"], more, k)
+                        ces_u = score_all(rq, rq2, it_u, f"proxy_{label}")
                         ingredients[("seen", label)] = dict(
                             pools=px["pools"], z=z_p, names=names_p, base=px["items"], more=more, items_full=it_u,
-                            ces_full=score_all(rq, rq2, it_u, f"proxy_{label}"), gold=px["gold"], known=known, ctx=ctx_p,
-                            groups=px["groups"])
+                            ces_full=ces_u, gold=px["gold"], known=known, ctx=ctx_p, groups=px["groups"],
+                            r2_full=r2_scores(rq, it_u, ces_u[0], f"proxy_{label}"))
                         if u_share > 0:
                             # the same proxy queries with nothing known about their gold: 3-review
                             # queries of both kinds, so the number of reviews tells nothing
                             z_u = add_meta(px["pools"], px["z"][..., keep], px["stats"], gold_fit, stats[0])
                             more_u = seen_more(px["pools"], z_u, names_p, px["items"], gold_fit)
                             it_v = candidates(px["items"], more_u, k)
+                            ces_v = score_all(rq, rq2, it_v, f"proxy_{label}")
                             ingredients[("unseen", label)] = dict(
                                 pools=px["pools"], z=z_u, names=names_p, base=px["items"], more=more_u, items_full=it_v,
-                                ces_full=score_all(rq, rq2, it_v, f"proxy_{label}"), gold=px["gold"], known=gold_fit,
-                                ctx=ctx_p, groups=px["groups"])
+                                ces_full=ces_v, gold=px["gold"], known=gold_fit, ctx=ctx_p, groups=px["groups"],
+                                r2_full=r2_scores(rq, it_v, ces_v[0], f"proxy_{label}"))
 
                     def make_part(ing, d, m, with_extra):
                         """Final-stage inputs of one part at depth d with the top m training-product
@@ -1166,6 +1216,9 @@ def run(args):
                             X = np.concatenate([X, stage_extra(F, fn, it)], axis=2)
                         if text_matcher is not None:
                             X = np.concatenate([X, text_matcher.features(ing["groups"], it)], axis=2)
+                        if ing.get("r2_full") is not None:
+                            X = np.concatenate([X, second_pass_features(
+                                lookup_scores(ing["items_full"], ing["r2_full"], it))], axis=2)
                         return {"items": it, "gold": ing["gold"], "X": X}
 
                     def J(r_real, r_seen):
@@ -1315,6 +1368,7 @@ def run(args):
                             stage_base, stage_base_choice = refit(baseline)
                     else:
                         stage_gbdt = None
+                    stage_reranker2, stage_r2_tag = reranker2, r2_tag
                     del ingredients
         else:
             log("Reranker never beat the fused ranking on tune: not used.")
@@ -1499,6 +1553,12 @@ def run(args):
                 ces_full.append(rerank_scores(extra, extra_queries[3], extra_products, items_full,
                                               label="test (final stage, 2nd)", cache=ce_cache("test", args.rerank_extra)))
             ctx_test = query_context([row["reviews"] for row in test]) if args.stage_query_context else None
+            r2_test = None
+            if stage_reranker2 is not None:
+                top_t = top_by_score(items_full, ces_full[0], args.rerank2_topk)
+                sc_t = rerank_scores(stage_reranker2, rerank_queries[3], rerank_products, top_t,
+                                     label="test (2nd pass)", cache=args.output / "ce" / f"test_r2_{stage_r2_tag}")
+                r2_test = lookup_scores(top_t, sc_t, items_full, missing="-inf")
 
             def stage_predict(model, choice):
                 items_g = items[:, :choice["depth"]]
@@ -1512,6 +1572,8 @@ def run(args):
                     X_g = np.concatenate([X_g, stage_extra(F_g, fn, items_g)], axis=2)
                 if text_matcher is not None:
                     X_g = np.concatenate([X_g, text_matcher.features(review_groups[3], items_g)], axis=2)
+                if r2_test is not None:
+                    X_g = np.concatenate([X_g, second_pass_features(lookup_scores(items_full, r2_test, items_g))], axis=2)
                 return top_items(items_g, model.scores(X_g, items_g))
 
             log(f"Test final stage: {stage_choice['text']}")
@@ -1640,6 +1702,16 @@ def main():
     parser.add_argument("--stage-text", action="store_true",
                         help="Learned final stage: add TextMatcher features (title/text overlap, brand, numbers, colours "
                              "and their gaps to the best candidate) to separate look-alike products.")
+    parser.add_argument("--rerank2", action="store_true",
+                        help="Second-pass reranker: continue --rerank2-init on fit queries with same-category hard "
+                             "negatives; scores the first reranker's top --rerank2-topk; features for the final stage.")
+    parser.add_argument("--rerank2-init", default=None, help="Starting reranker (default: --rerank-model).")
+    parser.add_argument("--rerank2-topk", type=int, default=30)
+    parser.add_argument("--rerank2-group", type=int, default=16)
+    parser.add_argument("--rerank2-batch", type=int, default=4)
+    parser.add_argument("--rerank2-epochs", type=int, default=1)
+    parser.add_argument("--rerank2-lr", type=float, default=1e-5)
+    parser.add_argument("--rerank2-neg-depth", type=int, default=50)
     parser.add_argument("--stage-seed", type=int, default=SEED,
                         help="Seed of the learned final stage (vary only to measure seed noise).")
     parser.add_argument("--stage-variant-min-gain", type=float, default=0.003,
