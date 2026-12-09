@@ -8,7 +8,7 @@
 # Nothing here may print or copy review text: the run log stays on the data machine, and only the
 # firewall-checked numbers go back.
 #
-# Current experiment: the v10 configuration (Kaggle 0.83805) through the harness = the baseline.
+# Incumbent: v10 configuration + second-pass reranker (run 010, holdout J 0.7563).
 set -euo pipefail
 : "${AR_OUT:?}" "${AR_CACHE:?}" "${AR_PROJECT:?}"
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
@@ -53,7 +53,7 @@ python retrieval.py --data data --student-id "$SID" \
   --neighbor --meta --era-knn --stage-model gbdt --seen-candidates 10 \
   --rerank --rerank-model outputs_v4/reranker --rerank-epochs 0 --rerank-bf16 --rerank-depth 100 \
   --rerank-test-model outputs_v5/reranker_full --rerank-extra outputs_v3b/reranker --rerank-weights \
-  --stage-depths 100 --stage-variants gbdt_bag+x \
+  --stage-depths 100 --stage-variants gbdt_bag+x --rerank2 \
   --cache-dir "$AR_CACHE/e5" --pool-cache "$AR_CACHE/pools" --output "$OUT" --ar-dump "$AR_OUT" "$@"
 
 # Keep newly computed test candidate pools for later runs.

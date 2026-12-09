@@ -47,3 +47,15 @@ same-category look-alikes. Result: tune CV +0.38%p but holdout only +0.09%p; rea
 lexical evidence is largely already in BM25/char channels and the reranker; it sharpens the very top
 but does not move golds across the top-10 boundary. Lesson: lexical attribute features are not where
 the remaining loss is; the 11–30 band needs a stronger cross-encoder signal (→ run 010).
+
+## Run 010 — second-pass reranker — KEEP — J 0.7563 (dJ +0.0049, p 0.044)
+Hypothesis: the first reranker never saw the system's actual confusions; continuing it on fit queries
+with same-predicted-category hard negatives (bi-encoder top-50, same category first; group 16, 1 epoch,
+lr 1e-5) and scoring only the top-30 gives the final stage a sharper signal in the 11–30 band.
+Result: real R@10 0.7440 → 0.7505 (+0.65%p; queries won/lost 40/27, sign p 0.14), seen +0.3, unseen +0.15
+(no shortcut signature). R@20 0.839 → 0.832 and R@1 0.388 → 0.385: the new signal reorders the top-10
+boundary rather than the very top. Short-review quartile 0.688 → 0.698.
+Caution: tune CV J did not move (0.7507 → 0.7497) while holdout improved; confirm with stage seeds
+(run 011) before building on it. Cost: training 143 min (longer than the 60 min estimate), total 257 min.
+Model and scores are cached (key in pool cache), so final-stage-only follow-ups are cheap.
+Decision: keep (rule satisfied); --rerank2 becomes the default in exp/run.sh.
