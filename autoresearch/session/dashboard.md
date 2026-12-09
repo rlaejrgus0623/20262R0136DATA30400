@@ -1,0 +1,19 @@
+# Autoresearch dashboard
+
+Updated 2026-12-09 10:13 UTC. Worker: running 008, uptime 5.034 h.
+Best valid run (raw J, before keep/discard rules): 007 J=0.7516
+
+| run | commit | status | J | real | seen | unseen | dJ vs ref | p(not better) | min | hypothesis |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 001 | 992f2c77 | crash |  |  |  |  |  |  | 0 | baseline: v10 configuration through the harness (depth 100, gbdt_bag+x, seen 10); first ru |
+| 002 | 992f2c77 | crash |  |  |  |  |  |  | 0 | noise calibration: final-stage seed 43 |
+| 003 | 992f2c77 | crash |  |  |  |  |  |  | 0 | noise calibration: final-stage seed 44 |
+| 004 | 9c04eca8 | crash |  |  |  |  |  |  | 0 | simplification: drop the MiniLM second reranker (settings unrecorded); keep if |dJ| within |
+| 005 | 6b7c2f2e | ok | 0.7514 | 0.7440 | 0.7600 | 0.6485 |  |  | 266 | baseline: v10 configuration through the harness; first run computes all caches (new AWS ac |
+| 006 | 6b7c2f2e | ok | 0.7501 | 0.7425 | 0.7590 | 0.6510 | -0.0013 | 0.7865 | 18 | noise calibration: final-stage seed 43 |
+| 007 | 6b7c2f2e | ok | 0.7516 | 0.7435 | 0.7610 | 0.6490 | +0.0002 | 0.4550 | 17 | noise calibration: final-stage seed 44 |
+| 008 | 0a0e574c | pending |  |  |  |  |  |  | 0 | simplification: drop the MiniLM second reranker (settings unrecorded); keep if |dJ| within |
+| 009 | d7b92212 | pending |  |  |  |  |  |  | 0 | family A: TextMatcher features in the final stage (title/text overlap, brand, numbers, col |
+| 010 | 9fa39149 | pending |  |  |  |  |  |  | 0 | family C: second-pass reranker (v4 continued 1 epoch on fit, same-category hard negatives  |
+
+Decisions (keep/discard) and analysis: worklog.md. Metric definitions: ../program.md.

@@ -1,0 +1,2 @@
+{"name":"maximise holdout J (Recall@10 test mixture), run tag dec08","metricName":"J","metricUnit":"","bestDirection":"higher","noiseFloor":0.0008,"maxRuns":60,"maxSeconds":535611,"targetMetric":null,"startedAt":1796811188,"type":"config"}
+{"run":1,"commit":"6b7c2f2","metric":0.7514,"status":"keep","segment":0,"description":"baseline: v10 configuration through the harness (depth 100, gbdt_bag+x, seen 10)","metrics":{"real":0.744,"seen":0.76,"unseen":0.6485,"run_min":265.6},"timestamp":1796811188,"parent":null}
