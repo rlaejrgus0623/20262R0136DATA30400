@@ -1,0 +1,5 @@
+{
+ "id": "014",
+ "op": "stop",
+ "note": "end of batch 3: stop the worker so the idle instance can shut down"
+}
