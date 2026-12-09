@@ -1,0 +1,13 @@
+{
+ "id": "016",
+ "commit": "d5c06acc06cd0248225ae7f48ba90c274921c733",
+ "entry": "exp/run.sh",
+ "args": [
+  "--stage-variants",
+  "gbdt_bag15+x"
+ ],
+ "timeout_min": 90,
+ "compare_to": "010",
+ "note": "family A: 15 bagged final-stage models instead of 5 (variance reduction)",
+ "submitted_epoch": 1796838211
+}
