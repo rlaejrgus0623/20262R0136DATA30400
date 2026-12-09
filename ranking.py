@@ -510,6 +510,7 @@ class StageModel:
 
 # Final-stage variants compared on tune (5-fold CV): name[+x], "+x" adds stage_extra features.
 STAGE_VARIANTS = {"gbdt": {"kind": "gbdt"}, "gbdt_bag": {"kind": "gbdt", "bags": 5},
+                  "gbdt_bag15": {"kind": "gbdt", "bags": 15},
                   "lgb_rank": {"kind": "lambdarank"}, "lgb_rank_bag": {"kind": "lambdarank", "bags": 5}}
 
 
