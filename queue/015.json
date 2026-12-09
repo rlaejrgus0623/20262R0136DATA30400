@@ -1,0 +1,14 @@
+{
+ "id": "015",
+ "commit": "d5c06acc06cd0248225ae7f48ba90c274921c733",
+ "entry": "exp/run.sh",
+ "args": [
+  "--stage-text",
+  "--stage-seed",
+  "43"
+ ],
+ "timeout_min": 90,
+ "compare_to": "011",
+ "note": "confirmation: incumbent + TextMatcher with stage seed 43 vs 011 (012 was +0.0022, p 0.20)",
+ "submitted_epoch": 1796838207
+}
