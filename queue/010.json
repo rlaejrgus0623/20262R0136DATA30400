@@ -1,0 +1,12 @@
+{
+ "id": "010",
+ "commit": "9fa39149270db2dbc2b27118f7869b3484bd6f2a",
+ "entry": "exp/run.sh",
+ "args": [
+  "--rerank2"
+ ],
+ "timeout_min": 300,
+ "compare_to": "005",
+ "note": "family C: second-pass reranker (v4 continued 1 epoch on fit, same-category hard negatives from bi-encoder top-50), scores top-30, 4 features",
+ "submitted_epoch": 1796804406
+}
