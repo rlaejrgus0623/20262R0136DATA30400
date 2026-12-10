@@ -73,3 +73,8 @@ the rule → confirm with stage seed 43 (vs 011) before adopting.
 ## Run 013 — second pass on the top-50 — discard — J 0.7557 (dJ −0.0005)
 Ranks 31–50 hold only 3.9% of real golds; scoring them added noise (seen −0.35, unseen +0.85) and cost
 83 min. The top-30 cut-off stays.
+
+## Kaggle check (user submission, 2026-12-10) — run 010: public 0.83976 (v10: 0.83805, +0.17%p)
+Same direction as the holdout (+0.49%p J, real +0.65%p) but smaller; the public half has ~10k queries, so
++0.17%p is within about one standard error. No contradiction → 010 stays the incumbent and the current
+best submission candidate.
