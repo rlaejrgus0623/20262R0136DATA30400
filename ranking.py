@@ -436,10 +436,11 @@ class StageModel:
       kind="lambdarank"  LightGBM LambdaMART: learns the order within each query directly instead
                          of P(gold) per candidate. Needs `pip install lightgbm` (ImportError otherwise)."""
 
-    def __init__(self, seed=SEED, kind="gbdt", bags=1, subsample=0.8):
+    def __init__(self, seed=SEED, kind="gbdt", bags=1, subsample=0.8, params=None):
         if kind not in ("gbdt", "lambdarank"):
             raise ValueError(f"unknown final-stage model {kind}")
         self.seed, self.kind, self.bags, self.subsample = seed, kind, bags, subsample
+        self.params = dict(params or {})  # overrides of the GBDT options below (variants *_reg / *_slow)
 
     def _rows(self, parts, rng=None):
         """Flatten the parts to candidate rows (queries stay contiguous, as LambdaMART needs).
@@ -485,6 +486,7 @@ class StageModel:
                        l2_regularization=1.0, random_state=seed)
         if bagged:
             options["max_features"] = 0.8  # scikit-learn >= 1.4
+        options.update(self.params)
         return HistGradientBoostingClassifier(**options).fit(X, y, sample_weight=w)
 
     def fit(self, parts):
@@ -511,6 +513,12 @@ class StageModel:
 # Final-stage variants compared on tune (5-fold CV): name[+x], "+x" adds stage_extra features.
 STAGE_VARIANTS = {"gbdt": {"kind": "gbdt"}, "gbdt_bag": {"kind": "gbdt", "bags": 5},
                   "gbdt_bag15": {"kind": "gbdt", "bags": 15},
+                  # stronger regularisation: the final stage learns from ~2,000 tune queries (run 017 over-fit)
+                  "gbdt_bag_reg": {"kind": "gbdt", "bags": 5, "params": {
+                      "max_leaf_nodes": 15, "min_samples_leaf": 200, "l2_regularization": 5.0, "max_features": 0.5}},
+                  # slower learning, more trees, smaller trees
+                  "gbdt_bag_slow": {"kind": "gbdt", "bags": 5, "params": {
+                      "learning_rate": 0.025, "max_iter": 500, "max_leaf_nodes": 15, "min_samples_leaf": 100}},
                   "lgb_rank": {"kind": "lambdarank"}, "lgb_rank_bag": {"kind": "lambdarank", "bags": 5}}
 
 

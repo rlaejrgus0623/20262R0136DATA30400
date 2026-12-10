@@ -913,13 +913,14 @@ def run(args):
     text_matcher2 = TextMatcher2(fields) if args.stage_text2 else None
     stage_choice = stage_base = stage_base_choice = None
     stage_reranker2 = stage_r2_tag = None
+    stage_reranker2b = stage_r2b_tag = None
     stage_weights, stage_seen = None, {n: 0.0 for n in seen_names}
     if args.rerank:
         def make_reranker(source):
             r = Reranker(source, device, args)
             return r.to_bf16() if args.rerank_bf16 else r
 
-        def train_reranker2(init, rq, q_dense, docs, gold, rows, cat, tag_parts, label):
+        def train_reranker2(init, rq, q_dense, docs, gold, rows, cat, tag_parts, label, products=None):
             """Second-pass reranker: `init` continued on (rq, gold) with the bi-encoder's top candidates of the
             gold's predicted category as negatives. Cached by a fingerprint of the recipe and its inputs."""
             tag = fingerprint(train_reranker, Reranker.logits, Reranker.products, budget_tokens, str(init),
@@ -944,7 +945,8 @@ def run(args):
                 r2 = Reranker(init, device, a2)
                 log(f"Training the second-pass reranker{label} from {init} on {len(rq)} queries "
                     f"({args.rerank2_epochs} epoch(s), group {args.rerank2_group}, same-category negatives first)...")
-                train_reranker(r2, rq, rerank_products, gold, negs, a2, np.random.default_rng(SEED + 7),
+                train_reranker(r2, rq, rerank_products if products is None else products, gold, negs, a2,
+                               np.random.default_rng(SEED + 7),
                                lambda epoch: None, epochs=args.rerank2_epochs, lr=args.rerank2_lr)
                 r2.save(out)
                 del r2
@@ -1147,6 +1149,25 @@ def run(args):
                                                          q_fit2, val_docs, gold_fit, fit, category,
                                                          (str(val_source), split_fp), "")
                         reranker2 = make_reranker(r2_dir)
+                    # --rerank2b: the same recipe on the extra (MiniLM) reranker: a second, different model of
+                    # the look-alike decision (017 showed the final stage needs new information, not finer
+                    # slices of the same evidence).
+                    reranker2b, r2b_tag = None, None
+                    if args.rerank2b and extra is not None:
+                        q_fit2 = fit_q if fit_q is not None else encode(model, tokenizer, query_tokens[0], args, device,
+                                                                        "validation fit queries")
+                        r2b_dir, r2b_tag = train_reranker2(args.rerank_extra, extra_queries[0], q_fit2, val_docs,
+                                                           gold_fit, fit, category, (str(val_source), split_fp, "b"),
+                                                           " (b)", products=extra_products)
+                        reranker2b = make_reranker(r2b_dir)
+
+                    def r2b_scores(queries_tok, items_full, first_scores, label):
+                        if reranker2b is None or queries_tok is None:
+                            return None
+                        top = top_by_score(items_full, first_scores, args.rerank2_topk)
+                        sc = rerank_scores(reranker2b, queries_tok, extra_products, top, label=f"{label} (2nd pass b)",
+                                           cache=args.output / "ce" / f"{label}_r2b_{r2b_tag}")
+                        return lookup_scores(top, sc, items_full, missing="-inf")
 
                     def r2_scores(queries_tok, items_full, first_scores, label):
                         if reranker2 is None:
@@ -1175,7 +1196,8 @@ def run(args):
                         ingredients[("real", label)] = dict(
                             pools=pools_s, z=z_g, names=names_g, base=it, more=more, items_full=it_u,
                             ces_full=ces_u, gold=gold_s, known=gold_fit, ctx=q_ctx[idx], groups=review_groups[idx],
-                            r2_full=r2_scores(rerank_queries[idx], it_u, ces_u[0], label))
+                            r2_full=r2_scores(rerank_queries[idx], it_u, ces_u[0], label),
+                            r2b_full=r2b_scores(extra_queries[idx] if extra else None, it_u, ces_u[0], label))
                     for label, px in proxy.items():
                         idx = 1 if label == "tune" else 2
                         rows = splits[idx]
@@ -1198,7 +1220,8 @@ def run(args):
                         ingredients[("seen", label)] = dict(
                             pools=px["pools"], z=z_p, names=names_p, base=px["items"], more=more, items_full=it_u,
                             ces_full=ces_u, gold=px["gold"], known=known, ctx=ctx_p, groups=px["groups"],
-                            r2_full=r2_scores(rq, it_u, ces_u[0], f"proxy_{label}"))
+                            r2_full=r2_scores(rq, it_u, ces_u[0], f"proxy_{label}"),
+                            r2b_full=r2b_scores(rq2, it_u, ces_u[0], f"proxy_{label}"))
                         if u_share > 0:
                             # the same proxy queries with nothing known about their gold: 3-review
                             # queries of both kinds, so the number of reviews tells nothing
@@ -1209,7 +1232,8 @@ def run(args):
                             ingredients[("unseen", label)] = dict(
                                 pools=px["pools"], z=z_u, names=names_p, base=px["items"], more=more_u, items_full=it_v,
                                 ces_full=ces_v, gold=px["gold"], known=gold_fit, ctx=ctx_p, groups=px["groups"],
-                                r2_full=r2_scores(rq, it_v, ces_v[0], f"proxy_{label}"))
+                                r2_full=r2_scores(rq, it_v, ces_v[0], f"proxy_{label}"),
+                                r2b_full=r2b_scores(rq2, it_v, ces_v[0], f"proxy_{label}"))
 
                     def make_part(ing, d, m, with_extra):
                         """Final-stage inputs of one part at depth d with the top m training-product
@@ -1230,6 +1254,9 @@ def run(args):
                         if ing.get("r2_full") is not None:
                             X = np.concatenate([X, second_pass_features(
                                 lookup_scores(ing["items_full"], ing["r2_full"], it))], axis=2)
+                        if ing.get("r2b_full") is not None:
+                            X = np.concatenate([X, second_pass_features(
+                                lookup_scores(ing["items_full"], ing["r2b_full"], it))], axis=2)
                         return {"items": it, "gold": ing["gold"], "X": X}
 
                     def J(r_real, r_seen):
@@ -1380,6 +1407,7 @@ def run(args):
                     else:
                         stage_gbdt = None
                     stage_reranker2, stage_r2_tag = reranker2, r2_tag
+                    stage_reranker2b, stage_r2b_tag = reranker2b, r2b_tag
                     del ingredients
         else:
             log("Reranker never beat the fused ranking on tune: not used.")
@@ -1581,6 +1609,12 @@ def run(args):
                 sc_t = rerank_scores(stage_reranker2, rerank_queries[3], rerank_products, top_t,
                                      label="test (2nd pass)", cache=args.output / "ce" / f"test_r2_{stage_r2_tag}")
                 r2_test = lookup_scores(top_t, sc_t, items_full, missing="-inf")
+            r2b_test = None
+            if stage_reranker2b is not None and extra is not None:
+                top_b = top_by_score(items_full, ces_full[0], args.rerank2_topk)
+                sc_b = rerank_scores(stage_reranker2b, extra_queries[3], extra_products, top_b,
+                                     label="test (2nd pass b)", cache=args.output / "ce" / f"test_r2b_{stage_r2b_tag}")
+                r2b_test = lookup_scores(top_b, sc_b, items_full, missing="-inf")
 
             def stage_predict(model, choice):
                 items_g = items[:, :choice["depth"]]
@@ -1598,6 +1632,8 @@ def run(args):
                     X_g = np.concatenate([X_g, text_matcher2.features(review_groups[3], items_g)], axis=2)
                 if r2_test is not None:
                     X_g = np.concatenate([X_g, second_pass_features(lookup_scores(items_full, r2_test, items_g))], axis=2)
+                if r2b_test is not None:
+                    X_g = np.concatenate([X_g, second_pass_features(lookup_scores(items_full, r2b_test, items_g))], axis=2)
                 return top_items(items_g, model.scores(X_g, items_g))
 
             log(f"Test final stage: {stage_choice['text']}")
@@ -1733,6 +1769,9 @@ def main():
                         help="Second-pass reranker: continue --rerank2-init on fit queries with same-category hard "
                              "negatives; scores the first reranker's top --rerank2-topk; features for the final stage.")
     parser.add_argument("--rerank2-init", default=None, help="Starting reranker (default: --rerank-model).")
+    parser.add_argument("--rerank2b", action="store_true",
+                        help="Also a second-pass reranker trained from --rerank-extra (same recipe); its scores on the "
+                             "first reranker's top --rerank2-topk become more final-stage features.")
     parser.add_argument("--rerank2-full", action="store_true",
                         help="Test only: retrain the second-pass reranker on all labelled queries, starting from "
                              "--rerank2-full-init (default: --rerank-test-model).")
