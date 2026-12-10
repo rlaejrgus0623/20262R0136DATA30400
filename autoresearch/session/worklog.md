@@ -123,3 +123,10 @@ Both seeds about -0.45 points: the extra lexical columns over-fit the sample-lim
   (and would then allow richer features).
 - 022 --rerank2b: same second-pass recipe trained from the MiniLM reranker (outputs_v3b) -> a second, different
   model of the look-alike decision (new information, per the 017 lesson). MiniLM is ~4x cheaper than ELECTRA.
+
+## Kaggle check — 019 (--rerank2-full, test only): public 0.84016 vs 012 0.84268 (-0.25 pt) -> rejected
+The all-data second pass (started from reranker_full, trained on 20k queries) made test predictions worse.
+Likely mechanism: the final stage learned its r2 feature mapping (gap / z / rank shapes) from the fit-trained r2
+started from the fit reranker; a differently initialised, more confident model shifts those distributions at
+test time, and the gain from 25% more data is smaller than the mismatch. Lesson: for learned stacking features,
+keep the test-time model the same one whose scores the final stage was trained on. Kaggle final stays 012.
