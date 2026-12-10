@@ -613,6 +613,61 @@ class TextMatcher:
         return np.where(valid[..., None], out, 0.0).astype(np.float32)
 
 
+TEXT2_NAMES = ("rev_max_title", "rev_mean_title", "rev_max_text", "bigram_text", "features_overlap",
+               "description_overlap", "model_token_match", "gap_rev_max_title", "gap_bigram_text")
+
+
+class TextMatcher2(TextMatcher):
+    """Deeper lexical evidence (run 012 showed exact-word evidence helps): the best single review's IDF
+    overlap with the title/text (one precise review can identify a product even if the others are vague),
+    word-bigram overlap with the product text (phrases), overlap with the features and description fields
+    separately, and alphanumeric model-like tokens (e.g. x200) shared by reviews and product."""
+
+    def __init__(self, fields, max_text_tokens=400):
+        super().__init__(fields, max_text_tokens)
+        self.feat, self.desc, self.bigrams = [], [], []
+        for title, store, features, description in fields:
+            self.feat.append(set(TOKEN_RE.findall(features.lower())[:max_text_tokens]))
+            self.desc.append(set(TOKEN_RE.findall(description.lower())[:max_text_tokens]))
+            toks = TOKEN_RE.findall(" ".join((title, features, description)).lower())[:max_text_tokens]
+            self.bigrams.append(set(zip(toks, toks[1:])))
+
+    def features(self, groups, items):
+        n, k = items.shape
+        out = np.zeros((n, k, len(TEXT2_NAMES)), dtype=np.float32)
+        for r in range(n):
+            revs = []
+            for text in groups[r]:
+                words = set(TOKEN_RE.findall(text.lower()))
+                if words:
+                    w = {t: self.idf.get(t, 0.0) for t in words}
+                    revs.append((words, w, sum(w.values()) or 1.0))
+            all_words = set().union(*(x[0] for x in revs)) if revs else set()
+            w_all = {t: self.idf.get(t, 0.0) for t in all_words}
+            toks = TOKEN_RE.findall(" ".join(groups[r]).lower())
+            q_bigrams = set(zip(toks, toks[1:]))
+            models = {t for t in all_words if any(ch.isdigit() for ch in t) and any(ch.isalpha() for ch in t)}
+            mass_all = sum(w_all.values()) or 1.0
+            for c in range(k):
+                i = items[r, c]
+                if i < 0:
+                    continue
+                title, text = self.title[i], self.text[i]
+                if revs:
+                    per_t = [sum(w[t] for t in words & title) / m for words, w, m in revs]
+                    per_x = [sum(w[t] for t in words & text) / m for words, w, m in revs]
+                    out[r, c, 0], out[r, c, 1], out[r, c, 2] = max(per_t), float(np.mean(per_t)), max(per_x)
+                out[r, c, 3] = len(q_bigrams & self.bigrams[i]) / len(q_bigrams) if q_bigrams else 0.0
+                out[r, c, 4] = sum(w_all[t] for t in all_words & self.feat[i]) / mass_all
+                out[r, c, 5] = sum(w_all[t] for t in all_words & self.desc[i]) / mass_all
+                out[r, c, 6] = len(models & text) / len(models) if models else 0.0
+        valid = items >= 0
+        for j, src in ((7, 0), (8, 3)):
+            x = np.where(valid, out[..., src], -np.inf)
+            out[..., j] = np.where(valid, out[..., src] - x.max(axis=1, keepdims=True), 0.0)
+        return np.where(valid[..., None], out, 0.0).astype(np.float32)
+
+
 SECOND_PASS_NAMES = ("r2_z", "r2_rank", "r2_gap", "r2_scored")
 
 

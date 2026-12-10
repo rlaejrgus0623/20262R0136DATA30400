@@ -28,7 +28,7 @@ from transformers import (AutoModel, AutoModelForSequenceClassification, AutoTok
 
 from autoresearch import bench
 from ranking import (META_COMPONENTS, STAT_NAMES, CategoryModel, EraModel, LexicalIndex, SeenMatch,
-                     StageModel, TextMatcher, append_channel, extra_candidates, second_pass_features, top_by_score, clean, top, zscore_rows, pool_values, query_context, union_candidates,
+                     StageModel, TextMatcher, TextMatcher2, append_channel, extra_candidates, second_pass_features, top_by_score, clean, top, zscore_rows, pool_values, query_context, union_candidates,
                      build_pools, combine_rerank, dual_softmax, evaluate_stage, gold_ranks, hit_mask,
                      lookup_scores, metadata, mine_negatives, paired, parse_stage_variant,
                      rank_report, recall_at_10, review_stats, reviews, rrf_scores, stage_extra, stage_features,
@@ -910,6 +910,7 @@ def run(args):
     reranker, rerank_info, extra, stage_gbdt = None, {}, None, None
     ar_aux = {"setup_s": round(time.time() - run_began, 1)}
     text_matcher = TextMatcher(fields) if args.stage_text else None
+    text_matcher2 = TextMatcher2(fields) if args.stage_text2 else None
     stage_choice = stage_base = stage_base_choice = None
     stage_reranker2 = stage_r2_tag = None
     stage_weights, stage_seen = None, {n: 0.0 for n in seen_names}
@@ -1216,6 +1217,8 @@ def run(args):
                             X = np.concatenate([X, stage_extra(F, fn, it)], axis=2)
                         if text_matcher is not None:
                             X = np.concatenate([X, text_matcher.features(ing["groups"], it)], axis=2)
+                        if text_matcher2 is not None:
+                            X = np.concatenate([X, text_matcher2.features(ing["groups"], it)], axis=2)
                         if ing.get("r2_full") is not None:
                             X = np.concatenate([X, second_pass_features(
                                 lookup_scores(ing["items_full"], ing["r2_full"], it))], axis=2)
@@ -1572,6 +1575,8 @@ def run(args):
                     X_g = np.concatenate([X_g, stage_extra(F_g, fn, items_g)], axis=2)
                 if text_matcher is not None:
                     X_g = np.concatenate([X_g, text_matcher.features(review_groups[3], items_g)], axis=2)
+                if text_matcher2 is not None:
+                    X_g = np.concatenate([X_g, text_matcher2.features(review_groups[3], items_g)], axis=2)
                 if r2_test is not None:
                     X_g = np.concatenate([X_g, second_pass_features(lookup_scores(items_full, r2_test, items_g))], axis=2)
                 return top_items(items_g, model.scores(X_g, items_g))
@@ -1702,6 +1707,9 @@ def main():
     parser.add_argument("--stage-text", action="store_true",
                         help="Learned final stage: add TextMatcher features (title/text overlap, brand, numbers, colours "
                              "and their gaps to the best candidate) to separate look-alike products.")
+    parser.add_argument("--stage-text2", action="store_true",
+                        help="Learned final stage: add TextMatcher2 features (best single review's overlap, bigrams, "
+                             "per-field overlap, model-like tokens).")
     parser.add_argument("--rerank2", action="store_true",
                         help="Second-pass reranker: continue --rerank2-init on fit queries with same-category hard "
                              "negatives; scores the first reranker's top --rerank2-topk; features for the final stage.")
