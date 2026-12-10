@@ -1,0 +1,13 @@
+{
+ "id": "024",
+ "commit": "d44b50f26a13c9350dc3d78a0da541129dcab78f",
+ "entry": "exp/run.sh",
+ "args": [
+  "--rerank2-more",
+  "1"
+ ],
+ "timeout_min": 360,
+ "compare_to": "012",
+ "note": "second pass continued one more epoch (round 2, fresh same-category negatives) vs 012",
+ "submitted_epoch": 1796908092
+}

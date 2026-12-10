@@ -1,0 +1,15 @@
+{
+ "id": "025",
+ "commit": "d44b50f26a13c9350dc3d78a0da541129dcab78f",
+ "entry": "exp/run.sh",
+ "args": [
+  "--rerank2-more",
+  "1",
+  "--stage-seed",
+  "43"
+ ],
+ "timeout_min": 90,
+ "compare_to": "015",
+ "note": "seed-43 pair of 024 vs 015",
+ "submitted_epoch": 1796908092
+}
