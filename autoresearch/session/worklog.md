@@ -130,3 +130,8 @@ Likely mechanism: the final stage learned its r2 feature mapping (gap / z / rank
 started from the fit reranker; a differently initialised, more confident model shifts those distributions at
 test time, and the gain from 25% more data is smaller than the mismatch. Lesson: for learned stacking features,
 keep the test-time model the same one whose scores the final stage was trained on. Kaggle final stays 012.
+
+## 021 discard: slower/smaller-tree final stage (lr 0.025, 500 trees, 15 leaves, min leaf 100)
+J 0.7546 (dJ -0.0038), real 0.7415 (-1.3 pt), seen +0.7 pt. Same pattern as 020: smaller trees lose the
+real-query interactions and lean on the seen-product features. With 020 this closes the final-stage capacity
+question: the incumbent's capacity (31 leaves, min leaf 50, lr 0.05, 300 trees) is the right side of the trade-off.
