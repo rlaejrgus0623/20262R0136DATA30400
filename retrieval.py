@@ -919,6 +919,40 @@ def run(args):
             r = Reranker(source, device, args)
             return r.to_bf16() if args.rerank_bf16 else r
 
+        def train_reranker2(init, rq, q_dense, docs, gold, rows, cat, tag_parts, label):
+            """Second-pass reranker: `init` continued on (rq, gold) with the bi-encoder's top candidates of the
+            gold's predicted category as negatives. Cached by a fingerprint of the recipe and its inputs."""
+            tag = fingerprint(train_reranker, Reranker.logits, Reranker.products, budget_tokens, str(init),
+                              args.rerank2_group, args.rerank2_batch, args.rerank2_epochs, args.rerank2_lr,
+                              args.rerank2_neg_depth, args.rerank_query_length, args.rerank_product_length,
+                              *tag_parts)
+            out = (args.pool_cache / "reranker2" / tag) if args.pool_cache else args.output / f"reranker2_{tag}"
+            if not (out / "model.safetensors").exists():
+                began_r2 = time.time()
+                dense = mine_model_negatives(q_dense, docs, gold, device, 0, args.rerank2_neg_depth)
+                pred = cat.item_probs.argmax(axis=1) if cat is not None else None
+                c2i = {c: i for i, c in enumerate(cat.classes)} if cat is not None else {}
+                negs = []
+                for row_i, cand in enumerate(dense):
+                    if pred is not None:
+                        g = c2i.get(rows[row_i]["category_path"], -1)
+                        cand = np.r_[cand[pred[cand] == g], cand[pred[cand] != g]]
+                    negs.append(np.asarray(cand[:max(2 * args.rerank2_group, 16)]))
+                a2 = argparse.Namespace(**vars(args))
+                a2.rerank_group, a2.rerank_batch, a2.rerank_grad_checkpointing = (
+                    args.rerank2_group, args.rerank2_batch, True)
+                r2 = Reranker(init, device, a2)
+                log(f"Training the second-pass reranker{label} from {init} on {len(rq)} queries "
+                    f"({args.rerank2_epochs} epoch(s), group {args.rerank2_group}, same-category negatives first)...")
+                train_reranker(r2, rq, rerank_products, gold, negs, a2, np.random.default_rng(SEED + 7),
+                               lambda epoch: None, epochs=args.rerank2_epochs, lr=args.rerank2_lr)
+                r2.save(out)
+                del r2
+                torch.cuda.empty_cache() if torch.cuda.is_available() else None
+                ar_aux["rerank2" + label.strip().replace(" ", "_").replace("(", "").replace(")", "") + "_train_s"] = \
+                    round(time.time() - began_r2, 1)
+            return out, tag
+
         ce_sfx = cache_suffix("ce", fingerprint(budget_tokens, Reranker.products, Reranker.logits, clean, reviews,
                                                  metadata, args.rerank_query_length, args.rerank_product_length))
 
@@ -1107,37 +1141,11 @@ def run(args):
                     # look-alikes most errors pick). It scores only the top-K of the first reranker.
                     reranker2, r2_tag = None, None
                     if args.rerank2:
-                        r2_tag = fingerprint(train_reranker, Reranker.logits, Reranker.products, budget_tokens,
-                                             str(args.rerank2_init or args.rerank_model), args.rerank2_group,
-                                             args.rerank2_batch, args.rerank2_epochs, args.rerank2_lr,
-                                             args.rerank2_neg_depth, args.rerank_query_length,
-                                             args.rerank_product_length, str(val_source), split_fp)
-                        r2_dir = (args.pool_cache / "reranker2" / r2_tag) if args.pool_cache else args.output / "reranker2"
-                        if not (r2_dir / "model.safetensors").exists():
-                            began_r2 = time.time()
-                            q_fit = fit_q if fit_q is not None else encode(model, tokenizer, query_tokens[0], args, device,
-                                                                          "validation fit queries")
-                            dense = mine_model_negatives(q_fit, val_docs, gold_fit, device, 0, args.rerank2_neg_depth)
-                            pred = category.item_probs.argmax(axis=1) if category is not None else None
-                            c2i = {c: i for i, c in enumerate(category.classes)} if category is not None else {}
-                            negs = []
-                            for row_i, cand in enumerate(dense):
-                                if pred is not None:
-                                    g = c2i.get(fit[row_i]["category_path"], -1)
-                                    cand = np.r_[cand[pred[cand] == g], cand[pred[cand] != g]]
-                                negs.append(np.asarray(cand[:max(2 * args.rerank2_group, 16)]))
-                            a2 = argparse.Namespace(**vars(args))
-                            a2.rerank_group, a2.rerank_batch, a2.rerank_grad_checkpointing = (
-                                args.rerank2_group, args.rerank2_batch, True)
-                            r2 = Reranker(args.rerank2_init or args.rerank_model, device, a2)
-                            log(f"Training the second-pass reranker ({args.rerank2_epochs} epoch(s), group "
-                                f"{args.rerank2_group}, same-category negatives first)...")
-                            train_reranker(r2, rerank_queries[0], rerank_products, gold_fit, negs, a2,
-                                           np.random.default_rng(SEED + 7), lambda epoch: None,
-                                           epochs=args.rerank2_epochs, lr=args.rerank2_lr)
-                            r2.save(r2_dir)
-                            del r2
-                            ar_aux["rerank2_train_s"] = round(time.time() - began_r2, 1)
+                        q_fit2 = fit_q if fit_q is not None else encode(model, tokenizer, query_tokens[0], args, device,
+                                                                        "validation fit queries")
+                        r2_dir, r2_tag = train_reranker2(args.rerank2_init or args.rerank_model, rerank_queries[0],
+                                                         q_fit2, val_docs, gold_fit, fit, category,
+                                                         (str(val_source), split_fp), "")
                         reranker2 = make_reranker(r2_dir)
 
                     def r2_scores(queries_tok, items_full, first_scores, label):
@@ -1557,6 +1565,17 @@ def run(args):
                                               label="test (final stage, 2nd)", cache=ce_cache("test", args.rerank_extra)))
             ctx_test = query_context([row["reviews"] for row in test]) if args.stage_query_context else None
             r2_test = None
+            if stage_reranker2 is not None and args.rerank2_full:
+                # Test only: the same recipe on all labelled queries (fit + tune + holdout), starting from the
+                # test-time first reranker, as the bi-encoder and the first reranker do for test. Cannot be
+                # measured on holdout (it trains on it); the final stage still reads its scores as z/rank/gap.
+                labelled_rq = rerank_queries[0] + rerank_queries[1] + rerank_queries[2]
+                init_full = args.rerank2_full_init or args.rerank_test_model or args.rerank_model
+                full_dir, full_tag = train_reranker2(init_full, labelled_rq, train_q, final_docs, gold_all, labelled,
+                                                     category, (str(final_source), split_fp, "all"), " (all data)")
+                del stage_reranker2
+                stage_reranker2, stage_r2_tag = make_reranker(full_dir), full_tag
+                log(f"Test second pass: reranker trained on all {len(labelled_rq)} labelled queries ({full_tag})")
             if stage_reranker2 is not None:
                 top_t = top_by_score(items_full, ces_full[0], args.rerank2_topk)
                 sc_t = rerank_scores(stage_reranker2, rerank_queries[3], rerank_products, top_t,
@@ -1714,6 +1733,10 @@ def main():
                         help="Second-pass reranker: continue --rerank2-init on fit queries with same-category hard "
                              "negatives; scores the first reranker's top --rerank2-topk; features for the final stage.")
     parser.add_argument("--rerank2-init", default=None, help="Starting reranker (default: --rerank-model).")
+    parser.add_argument("--rerank2-full", action="store_true",
+                        help="Test only: retrain the second-pass reranker on all labelled queries, starting from "
+                             "--rerank2-full-init (default: --rerank-test-model).")
+    parser.add_argument("--rerank2-full-init", default=None)
     parser.add_argument("--rerank2-topk", type=int, default=30)
     parser.add_argument("--rerank2-group", type=int, default=16)
     parser.add_argument("--rerank2-batch", type=int, default=4)
