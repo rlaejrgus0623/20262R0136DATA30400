@@ -1,0 +1,12 @@
+{
+ "id": "022",
+ "commit": "349057b460296063071fee69750b8b6698ab3031",
+ "entry": "exp/run.sh",
+ "args": [
+  "--rerank2b"
+ ],
+ "timeout_min": 240,
+ "compare_to": "012",
+ "note": "second MiniLM second-pass reranker (same recipe from outputs_v3b) as extra final-stage features vs 012",
+ "submitted_epoch": 1796883246
+}

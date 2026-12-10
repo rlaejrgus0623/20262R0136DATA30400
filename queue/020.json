@@ -1,5 +1,13 @@
 {
  "id": "020",
- "op": "stop",
- "note": "end of batch 6"
+ "commit": "349057b460296063071fee69750b8b6698ab3031",
+ "entry": "exp/run.sh",
+ "args": [
+  "--stage-variants",
+  "gbdt_bag_reg+x"
+ ],
+ "timeout_min": 90,
+ "compare_to": "012",
+ "note": "final stage regularised (15 leaves, min leaf 200, l2 5, 50% features) vs 012: 017 suggested over-fitting",
+ "submitted_epoch": 1796883246
 }

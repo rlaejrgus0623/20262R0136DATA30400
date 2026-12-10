@@ -1,0 +1,13 @@
+{
+ "id": "021",
+ "commit": "349057b460296063071fee69750b8b6698ab3031",
+ "entry": "exp/run.sh",
+ "args": [
+  "--stage-variants",
+  "gbdt_bag_slow+x"
+ ],
+ "timeout_min": 90,
+ "compare_to": "012",
+ "note": "final stage slower learning (lr 0.025, 500 trees, 15 leaves, min leaf 100) vs 012",
+ "submitted_epoch": 1796883246
+}
