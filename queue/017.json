@@ -1,5 +1,13 @@
 {
  "id": "017",
- "op": "stop",
- "note": "end of batch 4"
+ "commit": "7b35bf9901a0a16f8d5edc6728410e6676bb80aa",
+ "entry": "exp/run.sh",
+ "args": [
+  "--stage-text",
+  "--stage-text2"
+ ],
+ "timeout_min": 90,
+ "compare_to": "012",
+ "note": "TextMatcher2 (best single review overlap, bigrams, per-field, model tokens) on top of incumbent+TextMatcher; vs 012",
+ "submitted_epoch": 1796876964
 }

@@ -1,0 +1,15 @@
+{
+ "id": "018",
+ "commit": "7b35bf9901a0a16f8d5edc6728410e6676bb80aa",
+ "entry": "exp/run.sh",
+ "args": [
+  "--stage-text",
+  "--stage-text2",
+  "--stage-seed",
+  "43"
+ ],
+ "timeout_min": 90,
+ "compare_to": "015",
+ "note": "seed-43 pair of 017: TextMatcher+TextMatcher2 vs 015 (TextMatcher, seed 43)",
+ "submitted_epoch": 1796876964
+}
