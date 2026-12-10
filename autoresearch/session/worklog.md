@@ -94,3 +94,14 @@ run 015 (same change, stage seed 43, vs 011) decides; 012 is the best submission
   benefit only measurable on Kaggle. Model + test scores are cached, so later stage configs reuse them.
 - Refactor of r2 training into train_reranker2(): same fingerprint inputs -> validation model reused; synthetic
   outputs byte-identical.
+
+## Batch 4 results
+- **015 KEEP** (TextMatcher confirmation, stage seed 43, vs 011 = same seed without it): J 0.7591, dJ +0.0035,
+  p 0.067, real +0.0010, seen +0.0065, R@1 real 0.4025 (vs 0.385). With 012 (+0.0022 at seed 42) and Kaggle
+  (012 public 0.84268 vs 010 0.83976, +0.29%p) three independent estimates agree. --stage-text is now the
+  exp/run.sh default; incumbent = 012 configuration (J 0.7584 at seed 42).
+  Why it works: the reranker sees 256 tokens of 5 concatenated reviews and smooths exact evidence; explicit
+  IDF word/number/colour/brand agreement separates same-category look-alikes (mostly visible in R@1 and seen).
+- **016 discard** (15 bags instead of 5, vs 010): dJ -0.0013, inside noise. Variance of the final stage is not
+  the bottleneck; more bags add no signal. Do not revisit bagging width.
+- Note for 017/018: they pass --stage-text explicitly, so they are unaffected by the default change.

@@ -1,7 +1,7 @@
 # Autoresearch dashboard
 
-Updated 2026-12-09 17:42 UTC. Worker: stopped by request, uptime 11.984 h.
-Best valid run (raw J, before keep/discard rules): 012 J=0.7584
+Updated 2026-12-10 05:24 UTC. Worker: running 017, uptime 0.939 h.
+Best valid run (raw J, before keep/discard rules): 015 J=0.7591
 
 | run | commit | status | J | real | seen | unseen | dJ vs ref | p(not better) | min | hypothesis |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -19,5 +19,11 @@ Best valid run (raw J, before keep/discard rules): 012 J=0.7584
 | 012 | 2498ee55 | ok | 0.7584 | 0.7545 | 0.7630 | 0.6505 | +0.0022 | 0.1960 | 19 | combine: incumbent + TextMatcher features (009 sharpened R@1-R@3) |
 | 013 | 2498ee55 | ok | 0.7557 | 0.7525 | 0.7595 | 0.6585 | -0.0005 | 0.5740 | 83 | variant: second-pass reranker scores the top-50 instead of top-30 (gold in ranks 31-50: 3. |
 | 014 |  | stopped |  |  |  |  |  |  | 0 | end of batch 3: stop the worker so the idle instance can shut down |
+| 015 | d5c06acc | ok | 0.7591 | 0.7520 | 0.7675 | 0.6510 | +0.0035 | 0.0670 | 26 | confirmation: incumbent + TextMatcher with stage seed 43 vs 011 (012 was +0.0022, p 0.20) |
+| 016 | d5c06acc | ok | 0.7549 | 0.7485 | 0.7625 | 0.6515 | -0.0013 | 0.7745 | 29 | family A: 15 bagged final-stage models instead of 5 (variance reduction) |
+| 017 | 7b35bf99 | pending |  |  |  |  |  |  | 0 | TextMatcher2 (best single review overlap, bigrams, per-field, model tokens) on top of incu |
+| 018 | 7b35bf99 | pending |  |  |  |  |  |  | 0 | seed-43 pair of 017: TextMatcher+TextMatcher2 vs 015 (TextMatcher, seed 43) |
+| 019 | d1453ae9 | pending |  |  |  |  |  |  | 0 | test-only: second-pass reranker retrained on all labelled queries from reranker_full; hold |
+| 020 |  | pending |  |  |  |  |  |  | 0 | end of batch 6 |
 
 Decisions (keep/discard) and analysis: worklog.md. Metric definitions: ../program.md.
