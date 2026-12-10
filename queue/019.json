@@ -1,5 +1,13 @@
 {
  "id": "019",
- "op": "stop",
- "note": "end of batch 5"
+ "commit": "d1453ae936588aaf9bea7f10ac6cdd5da89e03b9",
+ "entry": "exp/run.sh",
+ "args": [
+  "--stage-text",
+  "--rerank2-full"
+ ],
+ "timeout_min": 420,
+ "compare_to": "012",
+ "note": "test-only: second-pass reranker retrained on all labelled queries from reranker_full; holdout must equal 012 (Kaggle check)",
+ "submitted_epoch": 1796877191
 }
