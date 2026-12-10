@@ -78,3 +78,8 @@ Ranks 31–50 hold only 3.9% of real golds; scoring them added noise (seen −0.
 Same direction as the holdout (+0.49%p J, real +0.65%p) but smaller; the public half has ~10k queries, so
 +0.17%p is within about one standard error. No contradiction → 010 stays the incumbent and the current
 best submission candidate.
+
+## Kaggle check — run 012 (incumbent + TextMatcher): public 0.84268 (+0.29%p vs 010, +0.46%p vs v10)
+Holdout favoured 012 too (J 0.7584 vs 0.7563, real +0.40%p) but with p 0.20. Two independent signals now
+agree (holdout and one leaderboard comparison of two candidates). Adoption still follows the protocol:
+run 015 (same change, stage seed 43, vs 011) decides; 012 is the best submission candidate meanwhile.
