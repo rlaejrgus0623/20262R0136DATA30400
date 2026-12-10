@@ -135,3 +135,14 @@ keep the test-time model the same one whose scores the final stage was trained o
 J 0.7546 (dJ -0.0038), real 0.7415 (-1.3 pt), seen +0.7 pt. Same pattern as 020: smaller trees lose the
 real-query interactions and lean on the seen-product features. With 020 this closes the final-stage capacity
 question: the incumbent's capacity (31 leaves, min leaf 50, lr 0.05, 300 trees) is the right side of the trade-off.
+
+## 022 discard: MiniLM second pass (--rerank2b)
+J 0.7569 (dJ -0.0015), real 0.7500 (10 won / 19 lost), R@1 0.397. Training took 18 min. The MiniLM second
+pass is weaker than the ELECTRA one and mostly re-states it, so 4 more columns again cost more than they add.
+
+## Where we stand after batches 4-7 (12 runs)
+Kept: 010 (ELECTRA second pass), 012/015 (TextMatcher). Every other change at the final stage lost: more bags,
+more lexical columns, stronger or weaker capacity, a second (weaker) second pass, a test-only all-data second pass
+(Kaggle -0.25). The final stage is saturated on its ~2,000 tune queries; the only lever that clearly paid was a
+*better ranking model* (the second pass). Next: make the second pass itself stronger -> 024 continues it for one
+more epoch (--rerank2-more 1, new same-category negatives mined the same way), 025 is its seed-43 pair.

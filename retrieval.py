@@ -1148,6 +1148,12 @@ def run(args):
                         r2_dir, r2_tag = train_reranker2(args.rerank2_init or args.rerank_model, rerank_queries[0],
                                                          q_fit2, val_docs, gold_fit, fit, category,
                                                          (str(val_source), split_fp), "")
+                        for extra_round in range(args.rerank2_more):
+                            # one more epoch of the same recipe, continued from the cached model (the
+                            # epoch-1 model and its scores stay cached for the incumbent)
+                            r2_dir, r2_tag = train_reranker2(r2_dir, rerank_queries[0], q_fit2, val_docs, gold_fit,
+                                                             fit, category, (str(val_source), split_fp, "more", r2_tag),
+                                                             f" (round {extra_round + 2})")
                         reranker2 = make_reranker(r2_dir)
                     # --rerank2b: the same recipe on the extra (MiniLM) reranker: a second, different model of
                     # the look-alike decision (017 showed the final stage needs new information, not finer
@@ -1769,6 +1775,9 @@ def main():
                         help="Second-pass reranker: continue --rerank2-init on fit queries with same-category hard "
                              "negatives; scores the first reranker's top --rerank2-topk; features for the final stage.")
     parser.add_argument("--rerank2-init", default=None, help="Starting reranker (default: --rerank-model).")
+    parser.add_argument("--rerank2-more", type=int, default=0,
+                        help="Continue the second-pass reranker for this many more 1-epoch rounds (new negatives "
+                             "mined the same way; each round is cached).")
     parser.add_argument("--rerank2b", action="store_true",
                         help="Also a second-pass reranker trained from --rerank-extra (same recipe); its scores on the "
                              "first reranker's top --rerank2-topk become more final-stage features.")

@@ -1,6 +1,6 @@
 # Autoresearch dashboard
 
-Updated 2026-12-10 11:24 UTC. Worker: running 022, uptime 6.953 h.
+Updated 2026-12-10 13:08 UTC. Worker: stopped by request, uptime 7.76 h.
 Best valid run (raw J, before keep/discard rules): 015 J=0.7591
 
 | run | commit | status | J | real | seen | unseen | dJ vs ref | p(not better) | min | hypothesis |
@@ -26,7 +26,7 @@ Best valid run (raw J, before keep/discard rules): 015 J=0.7591
 | 019 | d1453ae9 | ok | 0.7584 | 0.7545 | 0.7630 | 0.6505 | +0.0000 | 1.0000 | 269 | test-only: second-pass reranker retrained on all labelled queries from reranker_full; hold |
 | 020 | 349057b4 | ok | 0.7580 | 0.7460 | 0.7720 | 0.6450 | -0.0005 | 0.5905 | 19 | final stage regularised (15 leaves, min leaf 200, l2 5, 50% features) vs 012: 017 suggeste |
 | 021 | 349057b4 | ok | 0.7546 | 0.7415 | 0.7700 | 0.6450 | -0.0038 | 0.9480 | 22 | final stage slower learning (lr 0.025, 500 trees, 15 leaves, min leaf 100) vs 012 |
-| 022 | 349057b4 | pending |  |  |  |  |  |  | 0 | second MiniLM second-pass reranker (same recipe from outputs_v3b) as extra final-stage fea |
-| 023 |  | pending |  |  |  |  |  |  | 0 | end of batch 7 |
+| 022 | 349057b4 | ok | 0.7569 | 0.7500 | 0.7650 | 0.6505 | -0.0015 | 0.7610 | 48 | second MiniLM second-pass reranker (same recipe from outputs_v3b) as extra final-stage fea |
+| 023 |  | stopped |  |  |  |  |  |  | 0 | end of batch 7 |
 
 Decisions (keep/discard) and analysis: worklog.md. Metric definitions: ../program.md.
