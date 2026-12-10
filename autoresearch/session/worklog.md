@@ -113,3 +113,13 @@ final stage learns from only ~2,000 tune queries (x2 proxy parts), so 9 correlat
 over-fit the GBDT instead of adding signal. Lesson: the final stage is sample-limited — new features must carry
 information the existing ones do not (e.g. a different model), not finer slicing of the same lexical evidence.
 018 (seed-43 pair) will confirm; unless it reverses strongly, TextMatcher2 is dropped.
+
+## 018 confirms 017: TextMatcher2 dropped (seed 43: dJ -0.0044 vs 015, real 14 won / 20 lost)
+Both seeds about -0.45 points: the extra lexical columns over-fit the sample-limited final stage.
+
+## Batch 7 queued after 019 (stop moved to 023)
+- 020 gbdt_bag_reg+x (15 leaves, min leaf 200, l2 5, 50% features per split), 021 gbdt_bag_slow+x (lr 0.025,
+  500 trees, 15 leaves, min leaf 100): if the stage is sample-limited, stronger regularisation may gain on its own
+  (and would then allow richer features).
+- 022 --rerank2b: same second-pass recipe trained from the MiniLM reranker (outputs_v3b) -> a second, different
+  model of the look-alike decision (new information, per the 017 lesson). MiniLM is ~4x cheaper than ELECTRA.

@@ -1,6 +1,6 @@
 # Autoresearch dashboard
 
-Updated 2026-12-10 05:24 UTC. Worker: running 017, uptime 0.939 h.
+Updated 2026-12-10 06:14 UTC. Worker: running 019, uptime 1.772 h.
 Best valid run (raw J, before keep/discard rules): 015 J=0.7591
 
 | run | commit | status | J | real | seen | unseen | dJ vs ref | p(not better) | min | hypothesis |
@@ -21,9 +21,12 @@ Best valid run (raw J, before keep/discard rules): 015 J=0.7591
 | 014 |  | stopped |  |  |  |  |  |  | 0 | end of batch 3: stop the worker so the idle instance can shut down |
 | 015 | d5c06acc | ok | 0.7591 | 0.7520 | 0.7675 | 0.6510 | +0.0035 | 0.0670 | 26 | confirmation: incumbent + TextMatcher with stage seed 43 vs 011 (012 was +0.0022, p 0.20) |
 | 016 | d5c06acc | ok | 0.7549 | 0.7485 | 0.7625 | 0.6515 | -0.0013 | 0.7745 | 29 | family A: 15 bagged final-stage models instead of 5 (variance reduction) |
-| 017 | 7b35bf99 | pending |  |  |  |  |  |  | 0 | TextMatcher2 (best single review overlap, bigrams, per-field, model tokens) on top of incu |
-| 018 | 7b35bf99 | pending |  |  |  |  |  |  | 0 | seed-43 pair of 017: TextMatcher+TextMatcher2 vs 015 (TextMatcher, seed 43) |
+| 017 | 7b35bf99 | ok | 0.7537 | 0.7480 | 0.7605 | 0.6495 | -0.0047 | 0.9815 | 25 | TextMatcher2 (best single review overlap, bigrams, per-field, model tokens) on top of incu |
+| 018 | 7b35bf99 | ok | 0.7548 | 0.7490 | 0.7615 | 0.6505 | -0.0044 | 0.9815 | 25 | seed-43 pair of 017: TextMatcher+TextMatcher2 vs 015 (TextMatcher, seed 43) |
 | 019 | d1453ae9 | pending |  |  |  |  |  |  | 0 | test-only: second-pass reranker retrained on all labelled queries from reranker_full; hold |
-| 020 |  | pending |  |  |  |  |  |  | 0 | end of batch 6 |
+| 020 | 349057b4 | pending |  |  |  |  |  |  | 0 | final stage regularised (15 leaves, min leaf 200, l2 5, 50% features) vs 012: 017 suggeste |
+| 021 | 349057b4 | pending |  |  |  |  |  |  | 0 | final stage slower learning (lr 0.025, 500 trees, 15 leaves, min leaf 100) vs 012 |
+| 022 | 349057b4 | pending |  |  |  |  |  |  | 0 | second MiniLM second-pass reranker (same recipe from outputs_v3b) as extra final-stage fea |
+| 023 |  | pending |  |  |  |  |  |  | 0 | end of batch 7 |
 
 Decisions (keep/discard) and analysis: worklog.md. Metric definitions: ../program.md.
