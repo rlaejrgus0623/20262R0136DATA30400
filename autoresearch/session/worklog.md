@@ -105,3 +105,11 @@ run 015 (same change, stage seed 43, vs 011) decides; 012 is the best submission
 - **016 discard** (15 bags instead of 5, vs 010): dJ -0.0013, inside noise. Variance of the final stage is not
   the bottleneck; more bags add no signal. Do not revisit bagging width.
 - Note for 017/018: they pass --stage-text explicitly, so they are unaffected by the default change.
+
+## 017 discard: TextMatcher2 on top of TextMatcher (seed 42, vs 012)
+J 0.7537, dJ -0.0047 (p 0.98), real 0.7480 (won 12 / lost 25, sign p 0.047), tune CV J also lower (0.7536).
+R@1 unchanged (0.403). Why: the 9 new features are mostly re-expressions of TextMatcher's overlap signals; the
+final stage learns from only ~2,000 tune queries (x2 proxy parts), so 9 correlated extra columns add variance and
+over-fit the GBDT instead of adding signal. Lesson: the final stage is sample-limited — new features must carry
+information the existing ones do not (e.g. a different model), not finer slicing of the same lexical evidence.
+018 (seed-43 pair) will confirm; unless it reverses strongly, TextMatcher2 is dropped.
