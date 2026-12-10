@@ -83,3 +83,14 @@ best submission candidate.
 Holdout favoured 012 too (J 0.7584 vs 0.7563, real +0.40%p) but with p 0.20. Two independent signals now
 agree (holdout and one leaderboard comparison of two candidates). Adoption still follows the protocol:
 run 015 (same change, stage seed 43, vs 011) decides; 012 is the best submission candidate meanwhile.
+
+## Batches 5-6 queued behind batch 4 (no restart needed; stop moved to 020)
+- 017/018: `--stage-text --stage-text2` (TextMatcher2: best single review's IDF overlap with title/text, word bigrams,
+  features/description field overlap, alphanumeric model tokens, gaps) vs 012 (seed 42) and vs 015 (seed 43).
+  Hypothesis: 012's gain came from exact-word evidence; one precise review / phrase / model number can separate
+  look-alikes that the averaged overlap blurs.
+- 019: `--stage-text --rerank2-full`: test-only second-pass reranker retrained on all 20k labelled queries from
+  reranker_full (as the bi-encoder and first reranker already do for test). Holdout must equal 012 exactly (sanity);
+  benefit only measurable on Kaggle. Model + test scores are cached, so later stage configs reuse them.
+- Refactor of r2 training into train_reranker2(): same fingerprint inputs -> validation model reused; synthetic
+  outputs byte-identical.
