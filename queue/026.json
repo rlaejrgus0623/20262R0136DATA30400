@@ -1,5 +1,12 @@
 {
  "id": "026",
- "op": "stop",
- "note": "end of batch 8"
+ "commit": "c0b53665fe15ebc2a96ca493afd21c2fc183645c",
+ "entry": "exp/run.sh",
+ "args": [
+  "--rerank-rev"
+ ],
+ "timeout_min": 360,
+ "compare_to": "012",
+ "note": "per-review cross-encoder (one review vs product, full 128-token budget per review; max/mean over reviews on top-10) vs 012",
+ "submitted_epoch": 1796964942
 }
