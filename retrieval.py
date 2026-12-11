@@ -921,13 +921,16 @@ def run(args):
             r = Reranker(source, device, args)
             return r.to_bf16() if args.rerank_bf16 else r
 
-        def train_reranker2(init, rq, q_dense, docs, gold, rows, cat, tag_parts, label, products=None, out_dir=None):
+        def train_reranker2(init, rq, q_dense, docs, gold, rows, cat, tag_parts, label, products=None, out_dir=None,
+                            neg_source="dense"):
             """Second-pass reranker: `init` continued on (rq, gold) with the bi-encoder's top candidates of the
             gold's predicted category as negatives. Cached by a fingerprint of the recipe and its inputs."""
             tag = fingerprint(train_reranker, Reranker.logits, Reranker.products, budget_tokens, str(init),
                               args.rerank2_group, args.rerank2_batch, args.rerank2_epochs, args.rerank2_lr,
                               args.rerank2_neg_depth, args.rerank_query_length, args.rerank_product_length,
-                              *tag_parts)
+                              *tag_parts,
+                              *(() if neg_source == "dense" else
+                                ("negsrc", neg_source, args.rerank2_neg_pool, args.rerank2_neg_rerank)))
             cached = (args.pool_cache / "reranker2" / tag) if args.pool_cache else args.output / f"reranker2_{tag}"
             out = Path(out_dir) if out_dir else cached
             if out_dir and not (out / "model.safetensors").exists() and (cached / "model.safetensors").exists():
@@ -943,6 +946,21 @@ def run(args):
                         g = c2i.get(rows[row_i]["category_path"], -1)
                         cand = np.r_[cand[pred[cand] == g], cand[pred[cand] != g]]
                     negs.append(np.asarray(cand[:max(2 * args.rerank2_group, 16)]))
+                if neg_source != "dense":
+                    # Negatives the first reranker itself ranks highest: score the bi-encoder's top
+                    # `neg_pool` non-gold products of every fit query with the first reranker and put
+                    # its top `neg_rerank` first ("mix": then the same-category dense ones; "rerank": the
+                    # rest of the pool in reranker order).
+                    pool = np.asarray(mine_model_negatives(q_dense, docs, gold, device, 0, args.rerank2_neg_pool))
+                    sc = rerank_scores(reranker, rq, rerank_products if products is None else products, pool,
+                                       label=" (2nd-pass negatives)",
+                                       cache=ce_cache("r2neg", f"{init}_{args.rerank2_neg_pool}_{tag_parts[-1]}"))
+                    ranked = np.take_along_axis(pool, np.argsort(-sc, axis=1, kind="stable"), axis=1)
+                    keep = max(2 * args.rerank2_group, 16)
+                    for row_i in range(len(negs)):
+                        head = ranked[row_i] if neg_source == "rerank" else ranked[row_i, :args.rerank2_neg_rerank]
+                        tail = negs[row_i][~np.isin(negs[row_i], head)]
+                        negs[row_i] = np.r_[head, tail][:keep]
                 a2 = argparse.Namespace(**vars(args))
                 a2.rerank_group, a2.rerank_batch, a2.rerank_grad_checkpointing = (
                     args.rerank2_group, args.rerank2_batch, True)
@@ -1152,7 +1170,8 @@ def run(args):
                         r2_dir, r2_tag = train_reranker2(args.rerank2_init or args.rerank_model, rerank_queries[0],
                                                          q_fit2, val_docs, gold_fit, fit, category,
                                                          (str(val_source), split_fp), "",
-                                                         out_dir=args.rerank2_dir)
+                                                         out_dir=args.rerank2_dir,
+                                                         neg_source=args.rerank2_neg_source)
                         log(f"Second-pass reranker: {r2_dir} ({r2_tag})")
                         for extra_round in range(args.rerank2_more):
                             # one more epoch of the same recipe, continued from the cached model (the
@@ -1860,6 +1879,11 @@ def main():
     parser.add_argument("--rerank2-epochs", type=int, default=1)
     parser.add_argument("--rerank2-lr", type=float, default=1e-5)
     parser.add_argument("--rerank2-neg-depth", type=int, default=50)
+    parser.add_argument("--rerank2-neg-source", choices=["dense", "mix", "rerank"], default="dense",
+                        help="second-pass negatives: bi-encoder same-category (dense), or the first reranker's "
+                             "top-scored ones first (mix: top --rerank2-neg-rerank, then dense; rerank: all)")
+    parser.add_argument("--rerank2-neg-pool", type=int, default=20)
+    parser.add_argument("--rerank2-neg-rerank", type=int, default=8)
     parser.add_argument("--stage-seed", type=int, default=SEED,
                         help="Seed of the learned final stage (vary only to measure seed noise).")
     parser.add_argument("--stage-variant-min-gain", type=float, default=0.003,
