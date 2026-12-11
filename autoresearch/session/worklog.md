@@ -146,3 +146,10 @@ more lexical columns, stronger or weaker capacity, a second (weaker) second pass
 (Kaggle -0.25). The final stage is saturated on its ~2,000 tune queries; the only lever that clearly paid was a
 *better ranking model* (the second pass). Next: make the second pass itself stronger -> 024 continues it for one
 more epoch (--rerank2-more 1, new same-category negatives mined the same way), 025 is its seed-43 pair.
+
+## 024/025 discard: second pass, one more epoch (--rerank2-more 1)
+Seed 42: J 0.7588, dJ +0.0004 (p 0.43), real -0.4 pt (14/22). Seed 43: J 0.7605, dJ +0.0014 (p 0.27), real +0.3 pt
+(23/17). Mean +0.0009: inside noise and below the 0.0015 rule; R@1 unchanged (0.397); round 2 cost 144 min.
+Why: the second pass already learned what same-category bi-encoder negatives can teach in one epoch; another pass
+on the same negatives mostly sharpens scores without changing the order. More of the same recipe is saturated;
+the next gain has to come from a different input view -> 026 (per-review cross-encoder) is running.
