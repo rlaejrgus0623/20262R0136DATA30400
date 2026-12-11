@@ -174,3 +174,7 @@ reranker itself confuses. 028 scores the bi-encoder top-20 non-gold products of 
 (~320k pairs, ~40 min on L4, cached under ce/r2neg_*) and puts its top-8 first, then the same-category dense negatives.
 Replaces r2 (no new final-stage column). 029 = seed-43 pair vs 015. If not kept -> finalize 012 (no more experiments).
 Synthetic: default path byte-identical to 8058359; mix path runs end to end.
+
+## Reproducibility check (2026-12-11): PASSED
+`MODELS_ONLY=1 REUSE_CACHE=ar/cache bash reproduce.sh` on a fresh clone of autoresearch/dec08 (617af71): exit 0, output
+byte-identical to ar/runs/012/test_final.csv (pushed to branch ar/final). outputs_r2 zipped and downloaded by the user.
