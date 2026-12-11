@@ -1,6 +1,6 @@
 # Autoresearch dashboard
 
-Updated 2026-12-11 05:32 UTC. Worker: running 026, uptime 4.692 h.
+Updated 2026-12-11 09:14 UTC. Worker: stopped by request, uptime 7.697 h.
 Best valid run (raw J, before keep/discard rules): 025 J=0.7605
 
 | run | commit | status | J | real | seen | unseen | dJ vs ref | p(not better) | min | hypothesis |
@@ -30,7 +30,7 @@ Best valid run (raw J, before keep/discard rules): 025 J=0.7605
 | 023 |  | stopped |  |  |  |  |  |  | 0 | end of batch 7 |
 | 024 | d44b50f2 | ok | 0.7588 | 0.7505 | 0.7685 | 0.6515 | +0.0004 | 0.4295 | 261 | second pass continued one more epoch (round 2, fresh same-category negatives) vs 012 |
 | 025 | d44b50f2 | ok | 0.7605 | 0.7550 | 0.7670 | 0.6510 | +0.0014 | 0.2725 | 19 | seed-43 pair of 024 vs 015 |
-| 026 | c0b53665 | pending |  |  |  |  |  |  | 0 | per-review cross-encoder (one review vs product, full 128-token budget per review; max/mea |
-| 027 |  | pending |  |  |  |  |  |  | 0 | end of batch 8 |
+| 026 | c0b53665 | ok | 0.7566 | 0.7485 | 0.7660 | 0.6515 | -0.0019 | 0.7965 | 180 | per-review cross-encoder (one review vs product, full 128-token budget per review; max/mea |
+| 027 |  | stopped |  |  |  |  |  |  | 0 | end of batch 8 |
 
 Decisions (keep/discard) and analysis: worklog.md. Metric definitions: ../program.md.

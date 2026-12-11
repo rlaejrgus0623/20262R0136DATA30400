@@ -153,3 +153,17 @@ Seed 42: J 0.7588, dJ +0.0004 (p 0.43), real -0.4 pt (14/22). Seed 43: J 0.7605,
 Why: the second pass already learned what same-category bi-encoder negatives can teach in one epoch; another pass
 on the same negatives mostly sharpens scores without changing the order. More of the same recipe is saturated;
 the next gain has to come from a different input view -> 026 (per-review cross-encoder) is running.
+
+## 026 discard: per-review cross-encoder (late fusion)
+J 0.7566 (dJ -0.0019, p 0.80), real 0.7485 (11 won / 23 lost, sign p 0.058), seen +0.3 pt, R@1 real 0.399,
+shortest-review quartile 0.682 (vs 0.698 for 015). Training 84 min, total 180 min.
+Why: a single review is usually too vague to separate same-category look-alikes on its own; the concatenated
+input lets the reranker combine weak clues across reviews, which is exactly what late fusion throws away. The
+literature gain (reviewed-item retrieval) is for ranking items by many reviews per item, not for identifying one
+product from a handful of short reviews.
+
+## Research stopped (decision, 2026-12-11)
+18 runs since 010/012 produced no further holdout or Kaggle gain; ~7 h AWS remain and reproducibility is required
+for any Kaggle credit. Final configuration = 012 (exp/run.sh default: v10 + --rerank2 + --stage-text),
+holdout J 0.7584 (seed 42) / 0.7591 (seed 43), Kaggle public 0.84268. Remaining AWS goes to the reproducibility
+package (reproduce.sh + models on Google Drive + one verification run) and report numbers.
