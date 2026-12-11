@@ -167,3 +167,10 @@ product from a handful of short reviews.
 for any Kaggle credit. Final configuration = 012 (exp/run.sh default: v10 + --rerank2 + --stage-text),
 holdout J 0.7584 (seed 42) / 0.7591 (seed 43), Kaggle public 0.84268. Remaining AWS goes to the reproducibility
 package (reproduce.sh + models on Google Drive + one verification run) and report numbers.
+
+## Batch 9 (option B, user-approved last experiment): 028/029 queued
+Hypothesis: r2 negatives come from the bi-encoder top-50 (same predicted category first), which differ from the products the
+reranker itself confuses. 028 scores the bi-encoder top-20 non-gold products of every fit query with the first reranker
+(~320k pairs, ~40 min on L4, cached under ce/r2neg_*) and puts its top-8 first, then the same-category dense negatives.
+Replaces r2 (no new final-stage column). 029 = seed-43 pair vs 015. If not kept -> finalize 012 (no more experiments).
+Synthetic: default path byte-identical to 8058359; mix path runs end to end.
