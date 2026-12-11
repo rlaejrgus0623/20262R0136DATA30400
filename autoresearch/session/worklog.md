@@ -178,3 +178,11 @@ Synthetic: default path byte-identical to 8058359; mix path runs end to end.
 ## Reproducibility check (2026-12-11): PASSED
 `MODELS_ONLY=1 REUSE_CACHE=ar/cache bash reproduce.sh` on a fresh clone of autoresearch/dec08 (617af71): exit 0, output
 byte-identical to ar/runs/012/test_final.csv (pushed to branch ar/final). outputs_r2 zipped and downloaded by the user.
+
+## Batch 9 result: option B DISCARDED -> research finished, final = 012
+028 (seed 42) J 0.7548 (dJ -0.0037 vs 012, p_not_better 0.95; real -0.55 pt, won 13 / lost 24); 029 (seed 43) J 0.7561
+(dJ -0.0030 vs 015; real -0.35 pt). Both seeds worse. r2 training took 181 min (pool scoring + harder groups).
+Why: the first reranker's own top-scored non-gold products on its *training* (fit) queries include near-duplicates /
+false negatives (variants of the gold); pushing them down teaches r2 to separate products the labels cannot separate,
+which costs real queries. The bi-encoder same-category negatives were the better-calibrated hard set.
+Final configuration: 012 (holdout J 0.7584, Kaggle public 0.84268), reproduced byte-identically by reproduce.sh.
