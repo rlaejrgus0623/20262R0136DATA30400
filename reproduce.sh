@@ -10,8 +10,15 @@
 #   3. ELECTRA cross-encoder trained on the fit split (epochs on tune) -> outputs_v4/   (~3.5 h)
 #   4. ELECTRA cross-encoder trained on all labelled queries           -> outputs_v5/   (~3 h)
 #   5. (USE_MINILM=1) MiniLM cross-encoder, second reranker feature    -> outputs_v3b/  (~1 h)
-#   6. final: candidates from 5 channels + era, reranking depth 100, learned final stage
-#      (bagged gradient-boosted trees + candidate-relative features)  -> outputs_final/<ID>_final.csv (~6-8 h)
+#   6. final: candidates from 5 channels + era, ELECTRA reranking (depth 100), second-pass ELECTRA reranker
+#      on the top 30 (trained here on the fit split with same-category hard negatives -> outputs_r2/, ~2.5 h,
+#      skipped when outputs_r2/ holds the downloaded model), lexical-evidence features (TextMatcher), learned
+#      final stage (bagged gradient-boosted trees + candidate-relative features)
+#                                                                     -> outputs_final/<ID>_final.csv (~5 h)
+# This is the configuration of the final Kaggle submission (validation J 0.7584, public LB 0.84268).
+#
+# REUSE_CACHE=<dir>: reuse reranker scores / encodings / candidate pools computed earlier with the same code
+# (keys include the model paths and a fingerprint of the code), e.g. to re-check a finished run quickly.
 # A stage is skipped when its output already exists, so an interrupted run resumes.
 # Seeds are fixed in retrieval.py (random, numpy, torch, torch.cuda = 42); GPU arithmetic can still
 # make scores differ slightly from run to run.
@@ -79,13 +86,21 @@ fi
 
 EXTRA=()
 [ "$USE_MINILM" = 1 ] && EXTRA=(--rerank-extra outputs_v3b/reranker)
+CACHE_ARGS=(--cache-dir outputs_e5/cache --pool-cache outputs_final/pool_cache)
+mkdir -p outputs_final
+if [ -n "${REUSE_CACHE:-}" ]; then
+  ln -sfn "$REUSE_CACHE/ce" outputs_final/ce
+  ln -sfn "$REUSE_CACHE/enc" outputs_final/cache
+  for p in "$REUSE_CACHE"/pools/pools_test_*; do [ -d "$p" ] && ln -sfn "$p" "outputs_final/$(basename "$p")"; done
+  CACHE_ARGS=(--cache-dir "$REUSE_CACHE/e5" --pool-cache "$REUSE_CACHE/pools")
+fi
 echo "[6/6] final predictions"
 python retrieval.py --data "$DATA" --student-id "$STUDENT_ID" \
   --init-model outputs_v2/finetuned_model --epochs 0 --predict-from "$FULL" \
   --neighbor --meta --era-knn --stage-model gbdt --seen-candidates 10 \
   --rerank --rerank-model outputs_v4/reranker --rerank-epochs 0 --rerank-bf16 --rerank-depth 100 \
   --rerank-test-model outputs_v5/reranker_full ${EXTRA[@]+"${EXTRA[@]}"} --rerank-weights \
-  --stage-depths 100 --stage-variants gbdt_bag+x \
-  --cache-dir outputs_e5/cache --output outputs_final > reproduce_final.log 2>&1
+  --stage-depths 100 --stage-variants gbdt_bag+x --rerank2 --rerank2-dir outputs_r2 --stage-text \
+  "${CACHE_ARGS[@]}" --output outputs_final > reproduce_final.log 2>&1
 python check_submission.py "outputs_final/${STUDENT_ID}_final.csv" --data "$DATA"
 echo "Done: outputs_final/${STUDENT_ID}_final.csv"

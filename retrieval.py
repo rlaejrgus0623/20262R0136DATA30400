@@ -921,14 +921,17 @@ def run(args):
             r = Reranker(source, device, args)
             return r.to_bf16() if args.rerank_bf16 else r
 
-        def train_reranker2(init, rq, q_dense, docs, gold, rows, cat, tag_parts, label, products=None):
+        def train_reranker2(init, rq, q_dense, docs, gold, rows, cat, tag_parts, label, products=None, out_dir=None):
             """Second-pass reranker: `init` continued on (rq, gold) with the bi-encoder's top candidates of the
             gold's predicted category as negatives. Cached by a fingerprint of the recipe and its inputs."""
             tag = fingerprint(train_reranker, Reranker.logits, Reranker.products, budget_tokens, str(init),
                               args.rerank2_group, args.rerank2_batch, args.rerank2_epochs, args.rerank2_lr,
                               args.rerank2_neg_depth, args.rerank_query_length, args.rerank_product_length,
                               *tag_parts)
-            out = (args.pool_cache / "reranker2" / tag) if args.pool_cache else args.output / f"reranker2_{tag}"
+            cached = (args.pool_cache / "reranker2" / tag) if args.pool_cache else args.output / f"reranker2_{tag}"
+            out = Path(out_dir) if out_dir else cached
+            if out_dir and not (out / "model.safetensors").exists() and (cached / "model.safetensors").exists():
+                shutil.copytree(cached, out, dirs_exist_ok=True)  # the same recipe was trained before: reuse it
             if not (out / "model.safetensors").exists():
                 began_r2 = time.time()
                 dense = mine_model_negatives(q_dense, docs, gold, device, 0, args.rerank2_neg_depth)
@@ -1148,7 +1151,9 @@ def run(args):
                                                                         "validation fit queries")
                         r2_dir, r2_tag = train_reranker2(args.rerank2_init or args.rerank_model, rerank_queries[0],
                                                          q_fit2, val_docs, gold_fit, fit, category,
-                                                         (str(val_source), split_fp), "")
+                                                         (str(val_source), split_fp), "",
+                                                         out_dir=args.rerank2_dir)
+                        log(f"Second-pass reranker: {r2_dir} ({r2_tag})")
                         for extra_round in range(args.rerank2_more):
                             # one more epoch of the same recipe, continued from the cached model (the
                             # epoch-1 model and its scores stay cached for the incumbent)
@@ -1831,6 +1836,9 @@ def main():
                         help="Second-pass reranker: continue --rerank2-init on fit queries with same-category hard "
                              "negatives; scores the first reranker's top --rerank2-topk; features for the final stage.")
     parser.add_argument("--rerank2-init", default=None, help="Starting reranker (default: --rerank-model).")
+    parser.add_argument("--rerank2-dir", type=Path, default=None,
+                        help="Folder of the second-pass reranker: loaded if it holds a model, else trained and saved "
+                             "there (README: download it to skip ~2.5 h of training).")
     parser.add_argument("--rerank-rev", action="store_true",
                         help="Per-review cross-encoder: trained on (one review, product) pairs, scores each review "
                              "of a query on its own against the top --rerank-rev-topk; max/mean become features.")
