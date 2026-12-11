@@ -914,6 +914,7 @@ def run(args):
     stage_choice = stage_base = stage_base_choice = None
     stage_reranker2 = stage_r2_tag = None
     stage_reranker2b = stage_r2b_tag = None
+    stage_rev_scores = None
     stage_weights, stage_seen = None, {n: 0.0 for n in seen_names}
     if args.rerank:
         def make_reranker(source):
@@ -1167,6 +1168,48 @@ def run(args):
                                                            " (b)", products=extra_products)
                         reranker2b = make_reranker(r2b_dir)
 
+                    # --rerank-rev: a per-review cross-encoder (late fusion, as in reviewed-item retrieval):
+                    # the first reranker continued on (one review, product) pairs of fit queries with the same
+                    # same-category negatives; each review is then scored on its own against the first
+                    # reranker's top --rerank-rev-topk and the max / mean over reviews become features. The
+                    # concatenated input gives each review ~50 tokens; here every review gets the full budget.
+                    reranker_rev, rev_tag = None, None
+                    if args.rerank_rev:
+                        q_fit2 = fit_q if fit_q is not None else encode(model, tokenizer, query_tokens[0], args, device,
+                                                                        "validation fit queries")
+                        pick = np.random.default_rng(SEED + 11)
+                        one = [[g[int(pick.integers(len(g)))]] if g else [""] for g in review_groups[0]]
+                        rq_one = budget_tokens(reranker.tokenizer, one, args.rerank_rev_length)
+                        rev_dir, rev_tag = train_reranker2(args.rerank_model, rq_one, q_fit2, val_docs, gold_fit, fit,
+                                                           category, (str(val_source), split_fp, "rev",
+                                                                      args.rerank_rev_length), " (per review)")
+                        reranker_rev = make_reranker(rev_dir)
+
+                    def rev_scores(groups, items_full, first_scores, label):
+                        """(max, mean) over a query's reviews of the per-review scores of the top-K candidates
+                        (-inf elsewhere), or None."""
+                        if reranker_rev is None:
+                            return None
+                        top = top_by_score(items_full, first_scores, args.rerank_rev_topk)
+                        n_rev = max(len(g) for g in groups)
+                        per = np.full((len(groups), top.shape[1], n_rev), np.nan, dtype=np.float32)
+                        for j in range(n_rev):
+                            has = np.asarray([j < len(g) and bool(g[j].strip()) for g in groups])
+                            if not has.any():
+                                continue
+                            rq_j = budget_tokens(reranker_rev.tokenizer, [[g[j]] if j < len(g) else [""] for g in groups],
+                                                 args.rerank_rev_length)
+                            top_j = np.where(has[:, None], top, -1)
+                            sc = rerank_scores(reranker_rev, rq_j, rerank_products, top_j,
+                                               label=f"{label} (review {j + 1})",
+                                               cache=args.output / "ce" / f"{label}_rev{j}_{rev_tag}")
+                            per[:, :, j] = np.where(has[:, None] & (top >= 0), sc, np.nan)
+                        with np.errstate(all="ignore"):
+                            mx = np.where(np.isfinite(per).any(axis=2), np.nanmax(per, axis=2), -np.inf)
+                            mn = np.where(np.isfinite(per).any(axis=2), np.nanmean(per, axis=2), -np.inf)
+                        return (lookup_scores(top, mx, items_full, missing="-inf"),
+                                lookup_scores(top, mn, items_full, missing="-inf"))
+
                     def r2b_scores(queries_tok, items_full, first_scores, label):
                         if reranker2b is None or queries_tok is None:
                             return None
@@ -1203,7 +1246,8 @@ def run(args):
                             pools=pools_s, z=z_g, names=names_g, base=it, more=more, items_full=it_u,
                             ces_full=ces_u, gold=gold_s, known=gold_fit, ctx=q_ctx[idx], groups=review_groups[idx],
                             r2_full=r2_scores(rerank_queries[idx], it_u, ces_u[0], label),
-                            r2b_full=r2b_scores(extra_queries[idx] if extra else None, it_u, ces_u[0], label))
+                            r2b_full=r2b_scores(extra_queries[idx] if extra else None, it_u, ces_u[0], label),
+                            rev_full=rev_scores(review_groups[idx], it_u, ces_u[0], label))
                     for label, px in proxy.items():
                         idx = 1 if label == "tune" else 2
                         rows = splits[idx]
@@ -1227,7 +1271,8 @@ def run(args):
                             pools=px["pools"], z=z_p, names=names_p, base=px["items"], more=more, items_full=it_u,
                             ces_full=ces_u, gold=px["gold"], known=known, ctx=ctx_p, groups=px["groups"],
                             r2_full=r2_scores(rq, it_u, ces_u[0], f"proxy_{label}"),
-                            r2b_full=r2b_scores(rq2, it_u, ces_u[0], f"proxy_{label}"))
+                            r2b_full=r2b_scores(rq2, it_u, ces_u[0], f"proxy_{label}"),
+                            rev_full=rev_scores(px["groups"], it_u, ces_u[0], f"proxy_{label}"))
                         if u_share > 0:
                             # the same proxy queries with nothing known about their gold: 3-review
                             # queries of both kinds, so the number of reviews tells nothing
@@ -1239,7 +1284,8 @@ def run(args):
                                 pools=px["pools"], z=z_u, names=names_p, base=px["items"], more=more_u, items_full=it_v,
                                 ces_full=ces_v, gold=px["gold"], known=gold_fit, ctx=ctx_p, groups=px["groups"],
                                 r2_full=r2_scores(rq, it_v, ces_v[0], f"proxy_{label}"),
-                                r2b_full=r2b_scores(rq2, it_v, ces_v[0], f"proxy_{label}"))
+                                r2b_full=r2b_scores(rq2, it_v, ces_v[0], f"proxy_{label}"),
+                                rev_full=rev_scores(px["groups"], it_v, ces_v[0], f"proxy_{label}"))
 
                     def make_part(ing, d, m, with_extra):
                         """Final-stage inputs of one part at depth d with the top m training-product
@@ -1263,6 +1309,9 @@ def run(args):
                         if ing.get("r2b_full") is not None:
                             X = np.concatenate([X, second_pass_features(
                                 lookup_scores(ing["items_full"], ing["r2b_full"], it))], axis=2)
+                        if ing.get("rev_full") is not None:
+                            X = np.concatenate([X] + [second_pass_features(lookup_scores(ing["items_full"], v, it))
+                                                      for v in ing["rev_full"]], axis=2)
                         return {"items": it, "gold": ing["gold"], "X": X}
 
                     def J(r_real, r_seen):
@@ -1414,6 +1463,7 @@ def run(args):
                         stage_gbdt = None
                     stage_reranker2, stage_r2_tag = reranker2, r2_tag
                     stage_reranker2b, stage_r2b_tag = reranker2b, r2b_tag
+                    stage_rev_scores = rev_scores
                     del ingredients
         else:
             log("Reranker never beat the fused ranking on tune: not used.")
@@ -1615,6 +1665,9 @@ def run(args):
                 sc_t = rerank_scores(stage_reranker2, rerank_queries[3], rerank_products, top_t,
                                      label="test (2nd pass)", cache=args.output / "ce" / f"test_r2_{stage_r2_tag}")
                 r2_test = lookup_scores(top_t, sc_t, items_full, missing="-inf")
+            rev_test = None
+            if stage_rev_scores is not None:
+                rev_test = stage_rev_scores(review_groups[3], items_full, ces_full[0], "test")
             r2b_test = None
             if stage_reranker2b is not None and extra is not None:
                 top_b = top_by_score(items_full, ces_full[0], args.rerank2_topk)
@@ -1640,6 +1693,9 @@ def run(args):
                     X_g = np.concatenate([X_g, second_pass_features(lookup_scores(items_full, r2_test, items_g))], axis=2)
                 if r2b_test is not None:
                     X_g = np.concatenate([X_g, second_pass_features(lookup_scores(items_full, r2b_test, items_g))], axis=2)
+                if rev_test is not None:
+                    X_g = np.concatenate([X_g] + [second_pass_features(lookup_scores(items_full, v, items_g))
+                                                  for v in rev_test], axis=2)
                 return top_items(items_g, model.scores(X_g, items_g))
 
             log(f"Test final stage: {stage_choice['text']}")
@@ -1775,6 +1831,11 @@ def main():
                         help="Second-pass reranker: continue --rerank2-init on fit queries with same-category hard "
                              "negatives; scores the first reranker's top --rerank2-topk; features for the final stage.")
     parser.add_argument("--rerank2-init", default=None, help="Starting reranker (default: --rerank-model).")
+    parser.add_argument("--rerank-rev", action="store_true",
+                        help="Per-review cross-encoder: trained on (one review, product) pairs, scores each review "
+                             "of a query on its own against the top --rerank-rev-topk; max/mean become features.")
+    parser.add_argument("--rerank-rev-topk", type=int, default=10)
+    parser.add_argument("--rerank-rev-length", type=int, default=128)
     parser.add_argument("--rerank2-more", type=int, default=0,
                         help="Continue the second-pass reranker for this many more 1-epoch rounds (new negatives "
                              "mined the same way; each round is cached).")
