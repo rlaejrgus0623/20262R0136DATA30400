@@ -1,0 +1,13 @@
+{
+ "id": "028",
+ "commit": "32f7814068f9470d3c7453c55f13be5dda28aaef",
+ "entry": "exp/run.sh",
+ "args": [
+  "--rerank2-neg-source",
+  "mix"
+ ],
+ "timeout_min": 330,
+ "compare_to": "012",
+ "note": "B: second pass with the first reranker's top-8 negatives first (then same-category dense) vs 012",
+ "submitted_epoch": 1796985079
+}
