@@ -1,0 +1,14 @@
+{
+ "id": "032",
+ "commit": "344880f4ae3752b5755a634dca1b884f6058d045",
+ "entry": "exp/run.sh",
+ "args": [
+  "--stage-seenrev",
+  "--stage-seed",
+  "43"
+ ],
+ "timeout_min": 60,
+ "compare_to": "015",
+ "note": "seed-43 pair of 031 vs 015",
+ "submitted_epoch": 1797221640
+}

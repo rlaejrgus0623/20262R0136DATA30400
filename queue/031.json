@@ -1,0 +1,12 @@
+{
+ "id": "031",
+ "commit": "344880f4ae3752b5755a634dca1b884f6058d045",
+ "entry": "exp/run.sh",
+ "args": [
+  "--stage-seenrev"
+ ],
+ "timeout_min": 60,
+ "compare_to": "012",
+ "note": "idea 1: rare-word overlap with training reviews of seen candidates (2 refs each) vs 012",
+ "submitted_epoch": 1797221640
+}
