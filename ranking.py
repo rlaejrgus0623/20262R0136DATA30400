@@ -621,6 +621,62 @@ class TextMatcher:
         return np.where(valid[..., None], out, 0.0).astype(np.float32)
 
 
+SEENREV_NAMES = ("seenrev_max", "seenrev_mean", "seenrev_frac", "gap_seenrev_max")
+
+
+class SeenReviewMatcher:
+    """Rare-word evidence from the training reviews of a candidate that is a training product: for each
+    query review, the IDF-weighted share of its rare words (in at most `max_df_share` of the fit reviews)
+    that also occur in one of the candidate's reference reviews; then the best review, the mean over the
+    query's reviews and the share of query reviews with any such word, plus the best value's gap to the
+    query's best candidate. Every product gets exactly its last `refs` reviews as references (the proxy's
+    known gold has 2), so the number of references cannot reveal the proxy gold; shares, not counts,
+    so 3-review proxy queries and 5-review queries look alike. Candidates without references get 0."""
+
+    def __init__(self, fit_review_lists, refs=2, max_df_share=0.01):
+        df, n = {}, 0
+        for revs in fit_review_lists:
+            for text in revs:
+                n += 1
+                for w in set(TOKEN_RE.findall(text.lower())):
+                    df[w] = df.get(w, 0) + 1
+        cut = max_df_share * n
+        self.idf = {w: float(np.log((n + 1) / (c + 0.5))) for w, c in df.items() if c <= cut}
+        self.common = {w for w, c in df.items() if c > cut}
+        self.unseen_idf = float(np.log((n + 1) / 0.5))
+        self.refs = refs
+
+    def rare(self, text):
+        return {w: self.idf.get(w, self.unseen_idf) for w in set(TOKEN_RE.findall(text.lower()))
+                if w not in self.common and len(w) >= 3}
+
+    def references(self, items, raw_review_lists):
+        """item index -> list of rare-word sets of its last `refs` reviews."""
+        return {int(i): [set(self.rare(clean(r["text"]))) for r in revs[-self.refs:]]
+                for i, revs in zip(items, raw_review_lists)}
+
+    def features(self, groups, items, ref):
+        n, k = items.shape
+        out = np.zeros((n, k, len(SEENREV_NAMES)), dtype=np.float32)
+        for r in range(n):
+            q = [w for w in (self.rare(t) for t in groups[r]) if w]
+            if not q:
+                continue
+            for c in range(k):
+                refs_c = ref.get(int(items[r, c])) if items[r, c] >= 0 else None
+                if not refs_c:
+                    continue
+                best = [max((sum(w[t] for t in w.keys() & rs) for rs in refs_c), default=0.0) / sum(w.values())
+                        for w in q]
+                out[r, c, 0] = max(best)
+                out[r, c, 1] = sum(best) / len(best)
+                out[r, c, 2] = sum(b > 0 for b in best) / len(best)
+        valid = items >= 0
+        x = np.where(valid, out[..., 0], -np.inf)
+        out[..., 3] = np.where(valid, out[..., 0] - x.max(axis=1, keepdims=True), 0.0)
+        return np.where(valid[..., None], out, 0.0).astype(np.float32)
+
+
 TEXT2_NAMES = ("rev_max_title", "rev_mean_title", "rev_max_text", "bigram_text", "features_overlap",
                "description_overlap", "model_token_match", "gap_rev_max_title", "gap_bigram_text")
 

@@ -28,7 +28,7 @@ from transformers import (AutoModel, AutoModelForSequenceClassification, AutoTok
 
 from autoresearch import bench
 from ranking import (META_COMPONENTS, STAT_NAMES, CategoryModel, EraModel, LexicalIndex, SeenMatch,
-                     StageModel, TextMatcher, TextMatcher2, append_channel, extra_candidates, second_pass_features, top_by_score, clean, top, zscore_rows, pool_values, query_context, union_candidates,
+                     StageModel, TextMatcher, TextMatcher2, SeenReviewMatcher, append_channel, extra_candidates, second_pass_features, top_by_score, clean, top, zscore_rows, pool_values, query_context, union_candidates,
                      build_pools, combine_rerank, dual_softmax, evaluate_stage, gold_ranks, hit_mask,
                      lookup_scores, metadata, mine_negatives, paired, parse_stage_variant,
                      rank_report, recall_at_10, review_stats, reviews, rrf_scores, stage_extra, stage_features,
@@ -911,6 +911,15 @@ def run(args):
     ar_aux = {"setup_s": round(time.time() - run_began, 1)}
     text_matcher = TextMatcher(fields) if args.stage_text else None
     text_matcher2 = TextMatcher2(fields) if args.stage_text2 else None
+    seen_rev = (SeenReviewMatcher([[clean(r["text"]) for r in row["reviews"]] for row in fit])
+                if args.stage_seenrev else None)
+    seen_rev_refs = {}
+
+    def seenrev_ref(known_items, known_rows):
+        key = (len(known_rows), id(known_rows[-1]) if known_rows else 0)
+        if key not in seen_rev_refs:
+            seen_rev_refs[key] = seen_rev.references(known_items, [row["reviews"] for row in known_rows])
+        return seen_rev_refs[key]
     stage_choice = stage_base = stage_base_choice = None
     stage_reranker2 = stage_r2_tag = None
     stage_reranker2b = stage_r2b_tag = None
@@ -1268,7 +1277,7 @@ def run(args):
                         ces_u = score_all(rerank_queries[idx], extra_queries[idx] if extra else None, it_u, label)
                         ingredients[("real", label)] = dict(
                             pools=pools_s, z=z_g, names=names_g, base=it, more=more, items_full=it_u,
-                            ces_full=ces_u, gold=gold_s, known=gold_fit, ctx=q_ctx[idx], groups=review_groups[idx],
+                            ces_full=ces_u, gold=gold_s, known=gold_fit, known_rows=fit, ctx=q_ctx[idx], groups=review_groups[idx],
                             r2_full=r2_scores(rerank_queries[idx], it_u, ces_u[0], label),
                             r2b_full=r2b_scores(extra_queries[idx] if extra else None, it_u, ces_u[0], label),
                             rev_full=rev_scores(review_groups[idx], it_u, ces_u[0], label))
@@ -1293,7 +1302,7 @@ def run(args):
                         ces_u = score_all(rq, rq2, it_u, f"proxy_{label}")
                         ingredients[("seen", label)] = dict(
                             pools=px["pools"], z=z_p, names=names_p, base=px["items"], more=more, items_full=it_u,
-                            ces_full=ces_u, gold=px["gold"], known=known, ctx=ctx_p, groups=px["groups"],
+                            ces_full=ces_u, gold=px["gold"], known=known, known_rows=fit + rows, ctx=ctx_p, groups=px["groups"],
                             r2_full=r2_scores(rq, it_u, ces_u[0], f"proxy_{label}"),
                             r2b_full=r2b_scores(rq2, it_u, ces_u[0], f"proxy_{label}"),
                             rev_full=rev_scores(px["groups"], it_u, ces_u[0], f"proxy_{label}"))
@@ -1306,7 +1315,7 @@ def run(args):
                             ces_v = score_all(rq, rq2, it_v, f"proxy_{label}")
                             ingredients[("unseen", label)] = dict(
                                 pools=px["pools"], z=z_u, names=names_p, base=px["items"], more=more_u, items_full=it_v,
-                                ces_full=ces_v, gold=px["gold"], known=gold_fit, ctx=ctx_p, groups=px["groups"],
+                                ces_full=ces_v, gold=px["gold"], known=gold_fit, known_rows=fit, ctx=ctx_p, groups=px["groups"],
                                 r2_full=r2_scores(rq, it_v, ces_v[0], f"proxy_{label}"),
                                 r2b_full=r2b_scores(rq2, it_v, ces_v[0], f"proxy_{label}"),
                                 rev_full=rev_scores(px["groups"], it_v, ces_v[0], f"proxy_{label}"))
@@ -1327,6 +1336,9 @@ def run(args):
                             X = np.concatenate([X, text_matcher.features(ing["groups"], it)], axis=2)
                         if text_matcher2 is not None:
                             X = np.concatenate([X, text_matcher2.features(ing["groups"], it)], axis=2)
+                        if seen_rev is not None:
+                            X = np.concatenate([X, seen_rev.features(
+                                ing["groups"], it, seenrev_ref(ing["known"], ing["known_rows"]))], axis=2)
                         if ing.get("r2_full") is not None:
                             X = np.concatenate([X, second_pass_features(
                                 lookup_scores(ing["items_full"], ing["r2_full"], it))], axis=2)
@@ -1713,6 +1725,9 @@ def run(args):
                     X_g = np.concatenate([X_g, text_matcher.features(review_groups[3], items_g)], axis=2)
                 if text_matcher2 is not None:
                     X_g = np.concatenate([X_g, text_matcher2.features(review_groups[3], items_g)], axis=2)
+                if seen_rev is not None:
+                    X_g = np.concatenate([X_g, seen_rev.features(
+                        review_groups[3], items_g, seenrev_ref(gold_all, labelled))], axis=2)
                 if r2_test is not None:
                     X_g = np.concatenate([X_g, second_pass_features(lookup_scores(items_full, r2_test, items_g))], axis=2)
                 if r2b_test is not None:
@@ -1848,6 +1863,9 @@ def main():
     parser.add_argument("--stage-text", action="store_true",
                         help="Learned final stage: add TextMatcher features (title/text overlap, brand, numbers, colours "
                              "and their gaps to the best candidate) to separate look-alike products.")
+    parser.add_argument("--stage-seenrev", action="store_true",
+                        help="Learned final stage: rare-word overlap between the query's reviews and the last 2 "
+                             "training reviews of training-product candidates (SeenReviewMatcher).")
     parser.add_argument("--stage-text2", action="store_true",
                         help="Learned final stage: add TextMatcher2 features (best single review's overlap, bigrams, "
                              "per-field overlap, model-like tokens).")
