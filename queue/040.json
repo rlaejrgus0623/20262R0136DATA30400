@@ -1,0 +1,12 @@
+{
+ "id": "040",
+ "commit": "0781622af0d0c0d74fad5c5a4fd5ec4b3967fdd7",
+ "entry": "exp/run.sh",
+ "args": [
+  "--ar-analysis"
+ ],
+ "timeout_min": 70,
+ "compare_to": "012",
+ "note": "012 config + bottleneck analysis numbers (stage recall, errors, complementarity, review-count probe)",
+ "submitted_epoch": 1797329951
+}
