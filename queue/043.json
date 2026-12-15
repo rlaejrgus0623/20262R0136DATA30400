@@ -1,0 +1,15 @@
+{
+ "id": "043",
+ "commit": "303383bd2205bf2bf92475529d54d44b9b7466ab",
+ "entry": "exp/run.sh",
+ "args": [
+  "--rerank2c",
+  "microsoft/deberta-v3-base",
+  "--rerank2c-profile",
+  "200"
+ ],
+ "timeout_min": 60,
+ "compare_to": "012",
+ "note": "DeBERTa-v3-base second-pass profile (200 steps) + ELECTRA calibration; rerun of crashed 041",
+ "submitted_epoch": 1797334129
+}
