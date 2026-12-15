@@ -307,6 +307,16 @@ def budget_tokens(tokenizer, groups, max_length):
     return out
 
 
+def load_tokenizer(source, **options):
+    """AutoTokenizer, falling back to the slow (pure sentencepiece) tokenizer when building the fast one
+    fails, e.g. DeBERTa-v3's slow->fast conversion with an incompatible protobuf (run 041)."""
+    try:
+        return AutoTokenizer.from_pretrained(source, **options)
+    except Exception as error:  # noqa: BLE001 - any conversion failure: the slow tokenizer gives the same ids
+        log(f"Fast tokenizer for {source} failed ({error.__class__.__name__}); using the slow tokenizer")
+        return AutoTokenizer.from_pretrained(source, use_fast=False, **options)
+
+
 def _load_bin_as_safetensors(source, options):
     """Last resort for a hub model with only pytorch_model.bin: read the state dict with
     torch.load(weights_only=True) (safe), save it as safetensors in a local folder and load that."""
@@ -390,7 +400,7 @@ class Reranker:
     def __init__(self, source, device, args):
         local = Path(str(source)).exists()
         options = {"local_files_only": True if local else args.local_files_only}
-        self.tokenizer = AutoTokenizer.from_pretrained(source, **options)
+        self.tokenizer = load_tokenizer(source, **options)
         try:
             model = AutoModelForSequenceClassification.from_pretrained(
                 source, num_labels=1, use_safetensors=True, **options)
@@ -1025,7 +1035,7 @@ def run(args):
             out = Path(out_dir) if out_dir else cached
             if out_dir and not (out / "model.safetensors").exists() and (cached / "model.safetensors").exists():
                 shutil.copytree(cached, out, dirs_exist_ok=True)  # the same recipe was trained before: reuse it
-            if not (out / "model.safetensors").exists():
+            if profile or not (out / "model.safetensors").exists():
                 began_r2 = time.time()
                 dense = mine_model_negatives(q_dense, docs, gold, device, 0, args.rerank2_neg_depth)
                 pred = cat.item_probs.argmax(axis=1) if cat is not None else None
@@ -1351,7 +1361,7 @@ def run(args):
                     reranker2c, r2c_tag, c_products, c_queries, c_tok = None, None, None, None, None
                     if args.rerank2c:
                         c_tok = Reranker.__new__(Reranker)
-                        c_tok.tokenizer = AutoTokenizer.from_pretrained(args.rerank2c, local_files_only=args.local_files_only)
+                        c_tok.tokenizer = load_tokenizer(args.rerank2c, local_files_only=args.local_files_only)
                         c_products = Reranker.products(c_tok, fields, args.rerank_product_length)
                         c_queries = [budget_tokens(c_tok.tokenizer, g, args.rerank_query_length) for g in review_groups]
                         q_fit2 = fit_q if fit_q is not None else encode(model, tokenizer, query_tokens[0], args, device,

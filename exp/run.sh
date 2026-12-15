@@ -49,9 +49,10 @@ fi
 for m in outputs_v2/finetuned_model "$FULL" outputs_v4/reranker outputs_v5/reranker_full outputs_v3b/reranker; do
   [ -d "$m" ] || { echo "missing model folder: $m" >&2; exit 3; }
 done
-# DeBERTa-v3 tokenizers need sentencepiece (+ protobuf for the fast-tokenizer conversion)
+# DeBERTa-v3 tokenizers need sentencepiece (protobuf is left as installed: the slow tokenizer is used
+# when the fast conversion fails, see load_tokenizer)
 case " $* " in
-  *" --rerank2c "*) python -c "import sentencepiece, google.protobuf" 2>/dev/null || python -m pip install -q sentencepiece protobuf ;;
+  *" --rerank2c "*) python -c "import sentencepiece" 2>/dev/null || python -m pip install -q sentencepiece ;;
 esac
 python retrieval.py --data data --student-id "$SID" \
   --init-model outputs_v2/finetuned_model --epochs 0 --predict-from "$FULL" \
