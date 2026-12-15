@@ -222,3 +222,12 @@ Next: variant B (--stage-seenrev-qrev 3: features from the first 3 reviews of ev
 - Real holdout gold is never a training product, so demoting training products on 5-review queries is free J there; test has ~46% training golds -> Kaggle -0.56 pt. Seen gold top-10 only +1.0 pt (0.763 -> 0.773).
 - Review-count AUC from seenrev features only (query-grouped 5-fold CV): all 0.913, frac 0.890, no_frac 0.759, max 0.558, mean 0.560; controlled ~= pipeline (0.913 vs 0.914), so candidate composition is not the cause. Any-match share 0.72 (5 reviews) vs 0.63 (3 reviews).
 - Conclusion: A (drop frac) leaves AUC 0.76 -> not a fix. B/C (same 3 reviews for every query) remove the review-count signal by construction. General lesson: in this validation design, any feature whose distribution depends on the number of query reviews is a shortcut to "gold is not a training product".
+
+## 035/036 result: the 031 gain was entirely the review-count shortcut
+| run | J | real | seen | unseen | J_proxy | test top-1 train |
+|---|---|---|---|---|---|---|
+| 012 | 0.7584 | 0.7545 | 0.7630 | 0.6505 | 0.70225 | 0.5605 |
+| 035 A (no frac) | 0.7594 | 0.7525 | 0.7675 | 0.6525 | 0.70540 | 0.5509 |
+| 036 B (3 reviews) | 0.7584 | 0.7515 | 0.7665 | 0.6490 | 0.70305 | 0.5612 |
+- B removes the shortcut by construction and leaves dJ 0.0000 (p=0.50), J_proxy +0.08 pt (seed noise ~0.3 pt). A keeps part of the shortcut (AUC 0.76) and moves test top-1 train share by -1 pt.
+- 038 (subset score ensemble over B) dropped from the queue: B shows no signal to average, and the ensemble only changes 5-review queries, whose holdout golds are never training products, so its intended benefit (training-product golds in 5-review queries) cannot be measured on holdout at all; at most ~ the seen gain of B (+0.35 pt seen, ~+0.16 pt J-equivalent), within noise.
