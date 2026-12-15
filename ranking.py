@@ -633,7 +633,7 @@ class SeenReviewMatcher:
     known gold has 2), so the number of references cannot reveal the proxy gold; shares, not counts,
     so 3-review proxy queries and 5-review queries look alike. Candidates without references get 0."""
 
-    def __init__(self, fit_review_lists, refs=2, max_df_share=0.01, query_reviews=0):
+    def __init__(self, fit_review_lists, refs=2, max_df_share=0.01, query_reviews=0, drop_frac=False):
         df, n = {}, 0
         for revs in fit_review_lists:
             for text in revs:
@@ -648,6 +648,9 @@ class SeenReviewMatcher:
         # query_reviews > 0: use only the first `query_reviews` reviews of every query, so 5-review
         # queries (real, test) and 3-review proxy queries give features from the same number of reviews
         self.query_reviews = query_reviews
+        # drop_frac: leave out the share of query reviews with any match (its values are multiples of
+        # 1/number of reviews, so it can reveal the review count)
+        self.cols = [0, 1, 3] if drop_frac else [0, 1, 2, 3]
 
     def rare(self, text):
         return {w: self.idf.get(w, self.unseen_idf) for w in set(TOKEN_RE.findall(text.lower()))
@@ -678,7 +681,7 @@ class SeenReviewMatcher:
         valid = items >= 0
         x = np.where(valid, out[..., 0], -np.inf)
         out[..., 3] = np.where(valid, out[..., 0] - x.max(axis=1, keepdims=True), 0.0)
-        return np.where(valid[..., None], out, 0.0).astype(np.float32)
+        return np.where(valid[..., None], out, 0.0).astype(np.float32)[..., self.cols]
 
 
 TEXT2_NAMES = ("rev_max_title", "rev_mean_title", "rev_max_text", "bigram_text", "features_overlap",

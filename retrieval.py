@@ -912,7 +912,7 @@ def run(args):
     text_matcher = TextMatcher(fields) if args.stage_text else None
     text_matcher2 = TextMatcher2(fields) if args.stage_text2 else None
     seen_rev = (SeenReviewMatcher([[clean(r["text"]) for r in row["reviews"]] for row in fit],
-                                  query_reviews=args.stage_seenrev_qrev)
+                                  query_reviews=args.stage_seenrev_qrev, drop_frac=args.stage_seenrev_nofrac)
                 if args.stage_seenrev else None)
     seen_rev_refs = {}
 
@@ -1870,6 +1870,8 @@ def main():
     parser.add_argument("--stage-seenrev-qrev", type=int, default=0,
                         help="SeenReviewMatcher: use only the first N reviews of every query (3 = the proxy's "
                              "length, so the features cannot reveal the query's review count); 0 = all.")
+    parser.add_argument("--stage-seenrev-nofrac", action="store_true",
+                        help="SeenReviewMatcher: leave out the matched-review share (discrete in 1/review count).")
     parser.add_argument("--stage-text2", action="store_true",
                         help="Learned final stage: add TextMatcher2 features (best single review's overlap, bigrams, "
                              "per-field overlap, model-like tokens).")
