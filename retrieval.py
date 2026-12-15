@@ -28,7 +28,7 @@ from transformers import (AutoModel, AutoModelForSequenceClassification, AutoTok
 
 from autoresearch import bench
 from ranking import (META_COMPONENTS, STAT_NAMES, CategoryModel, EraModel, LexicalIndex, SeenMatch,
-                     StageModel, TextMatcher, TextMatcher2, SeenReviewMatcher, append_channel, extra_candidates, second_pass_features, top_by_score, clean, top, zscore_rows, pool_values, query_context, union_candidates,
+                     StageModel, TextMatcher, TextMatcher2, SeenReviewMatcher, ensemble_scores, review_subsets, append_channel, extra_candidates, second_pass_features, top_by_score, clean, top, zscore_rows, pool_values, query_context, union_candidates,
                      build_pools, combine_rerank, dual_softmax, evaluate_stage, gold_ranks, hit_mask,
                      lookup_scores, metadata, mine_negatives, paired, parse_stage_variant,
                      rank_report, recall_at_10, review_stats, reviews, rrf_scores, stage_extra, stage_features,
@@ -911,6 +911,8 @@ def run(args):
     ar_aux = {"setup_s": round(time.time() - run_began, 1)}
     text_matcher = TextMatcher(fields) if args.stage_text else None
     text_matcher2 = TextMatcher2(fields) if args.stage_text2 else None
+    if args.stage_seenrev_qens and args.stage_seenrev_qrev <= 0:
+        raise SystemExit("--stage-seenrev-qens needs --stage-seenrev-qrev N (the subset size)")
     seen_rev = (SeenReviewMatcher([[clean(r["text"]) for r in row["reviews"]] for row in fit],
                                   query_reviews=args.stage_seenrev_qrev, drop_frac=args.stage_seenrev_nofrac)
                 if args.stage_seenrev else None)
@@ -1337,9 +1339,17 @@ def run(args):
                             X = np.concatenate([X, text_matcher.features(ing["groups"], it)], axis=2)
                         if text_matcher2 is not None:
                             X = np.concatenate([X, text_matcher2.features(ing["groups"], it)], axis=2)
+                        alt = None
                         if seen_rev is not None:
-                            X = np.concatenate([X, seen_rev.features(
-                                ing["groups"], it, seenrev_ref(ing["known"], ing["known_rows"]))], axis=2)
+                            ref_ = seenrev_ref(ing["known"], ing["known_rows"])
+                            col0 = X.shape[2]
+                            X = np.concatenate([X, seen_rev.features(ing["groups"], it, ref_)], axis=2)
+                            if args.stage_seenrev_qens and max(len(g) for g in ing["groups"]) > seen_rev.query_reviews:
+                                # query-subsampling ensemble: the same features from each 3-review subset
+                                # of the query; trained on the first subset, scores averaged over all
+                                alt = {"alt_cols": slice(col0, X.shape[2]),
+                                       "alt": [seen_rev.features(g, it, ref_) for g in review_subsets(
+                                           ing["groups"], seen_rev.query_reviews, args.stage_seenrev_qens)]}
                         if ing.get("r2_full") is not None:
                             X = np.concatenate([X, second_pass_features(
                                 lookup_scores(ing["items_full"], ing["r2_full"], it))], axis=2)
@@ -1349,7 +1359,7 @@ def run(args):
                         if ing.get("rev_full") is not None:
                             X = np.concatenate([X] + [second_pass_features(lookup_scores(ing["items_full"], v, it))
                                                       for v in ing["rev_full"]], axis=2)
-                        return {"items": it, "gold": ing["gold"], "X": X}
+                        return dict({"items": it, "gold": ing["gold"], "X": X}, **(alt or {}))
 
                     def J(r_real, r_seen):
                         return (1 - sf) * r_real + sf * r_seen
@@ -1726,9 +1736,15 @@ def run(args):
                     X_g = np.concatenate([X_g, text_matcher.features(review_groups[3], items_g)], axis=2)
                 if text_matcher2 is not None:
                     X_g = np.concatenate([X_g, text_matcher2.features(review_groups[3], items_g)], axis=2)
+                alt_g = None
                 if seen_rev is not None:
-                    X_g = np.concatenate([X_g, seen_rev.features(
-                        review_groups[3], items_g, seenrev_ref(gold_all, labelled))], axis=2)
+                    ref_t = seenrev_ref(gold_all, labelled)
+                    col0 = X_g.shape[2]
+                    X_g = np.concatenate([X_g, seen_rev.features(review_groups[3], items_g, ref_t)], axis=2)
+                    if args.stage_seenrev_qens:
+                        alt_g = {"alt_cols": slice(col0, X_g.shape[2]),
+                                 "alt": [seen_rev.features(g, items_g, ref_t) for g in review_subsets(
+                                     review_groups[3], seen_rev.query_reviews, args.stage_seenrev_qens)]}
                 if r2_test is not None:
                     X_g = np.concatenate([X_g, second_pass_features(lookup_scores(items_full, r2_test, items_g))], axis=2)
                 if r2b_test is not None:
@@ -1736,7 +1752,7 @@ def run(args):
                 if rev_test is not None:
                     X_g = np.concatenate([X_g] + [second_pass_features(lookup_scores(items_full, v, items_g))
                                                   for v in rev_test], axis=2)
-                return top_items(items_g, model.scores(X_g, items_g))
+                return top_items(items_g, ensemble_scores(model, dict({"X": X_g, "items": items_g}, **(alt_g or {}))))
 
             log(f"Test final stage: {stage_choice['text']}")
             preds["stage_gbdt"] = stage_predict(stage_gbdt, stage_choice)
@@ -1870,6 +1886,10 @@ def main():
     parser.add_argument("--stage-seenrev-qrev", type=int, default=0,
                         help="SeenReviewMatcher: use only the first N reviews of every query (3 = the proxy's "
                              "length, so the features cannot reveal the query's review count); 0 = all.")
+    parser.add_argument("--stage-seenrev-qens", type=int, default=0,
+                        help="With --stage-seenrev-qrev 3: average the final-stage raw scores over this many "
+                             "3-review subsets of every 5-review query (10 = all), seenrev features recomputed "
+                             "per subset, every other feature fixed; trained on the first subset as in qrev.")
     parser.add_argument("--stage-seenrev-nofrac", action="store_true",
                         help="SeenReviewMatcher: leave out the matched-review share (discrete in 1/review count).")
     parser.add_argument("--stage-text2", action="store_true",

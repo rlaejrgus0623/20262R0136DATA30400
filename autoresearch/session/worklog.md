@@ -209,3 +209,9 @@ J_proxy = 0.54*R(unseen proxy) + 0.46*R(seen proxy), which compares 3-review que
 (unseen proxy -0.05 / -0.4 pt) while real jumped. Rule from now on: any feature that touches training-product
 candidates must be computed from the same number of reviews for every query, and is judged on J_proxy as well as J.
 Next: variant B (--stage-seenrev-qrev 3: features from the first 3 reviews of every query).
+
+## Batch 12 plan (2026-12-15): seenrev mismatch diagnosis
+- 034 diag (exp/diag.sh): 012/015/031/032 prediction comparison on test + holdout parts; review-count AUC from seenrev features only (controlled = same queries and candidates in 5- and 3-review form; pipeline = each form with its own candidates).
+- 035 A (--stage-seenrev-nofrac), 036 B (--stage-seenrev-qrev 3), 037 C (B + nofrac), all seed 42 vs 012. Report J and J_proxy = 0.54*unseen + 0.46*seen.
+- Test top-1 training-product share (012: 0.56) is a distribution-shift diagnostic only, not an acceptance criterion (user instruction).
+- 038 query-subsampling ensemble (--stage-seenrev-qrev 3 --stage-seenrev-qens 10): seenrev recomputed for each of the 10 3-review subsets of every 5-review query, every other feature fixed, final-stage raw scores averaged (score averaging, not feature averaging); trained as B. CPU only, no new GPU inference (all reranker scores come from the caches). Runs only if B looks promising; otherwise removed from the queue before it starts.

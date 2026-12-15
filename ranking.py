@@ -684,6 +684,36 @@ class SeenReviewMatcher:
         return np.where(valid[..., None], out, 0.0).astype(np.float32)[..., self.cols]
 
 
+def review_subsets(groups, size=3, count=10):
+    """`count` reorderings of every query's reviews whose first `size` reviews run through the
+    size-subsets of that query's reviews (10 = C(5, 3); a query with fewer distinct reviews cycles
+    through its own subsets). With SeenReviewMatcher(query_reviews=size), variant j sees subset j."""
+    from itertools import combinations
+    out = [[] for _ in range(count)]
+    for g in groups:
+        subs = list(combinations(range(len(g)), min(size, len(g)))) or [()]
+        for j in range(count):
+            first = subs[j % len(subs)]
+            out[j].append([g[i] for i in first] + [g[i] for i in range(len(g)) if i not in first])
+    return out
+
+
+def ensemble_scores(model, part, rows=None):
+    """Final-stage scores of a part; with part["alt"] (variants of the columns part["alt_cols"]),
+    the mean raw score over the variants (score averaging, not feature averaging)."""
+    sel = (lambda a: a) if rows is None else (lambda a: a[rows])
+    X, items = sel(part["X"]), sel(part["items"])
+    if not part.get("alt"):
+        return model.scores(X, items)
+    X = X.copy()
+    total = None
+    for a in part["alt"]:
+        X[..., part["alt_cols"]] = sel(a)
+        s = model.scores(X, items)
+        total = s if total is None else total + s
+    return total / len(part["alt"])
+
+
 TEXT2_NAMES = ("rev_max_title", "rev_mean_title", "rev_max_text", "bigram_text", "features_overlap",
                "description_overlap", "model_token_match", "gap_rev_max_title", "gap_bigram_text")
 
@@ -808,13 +838,13 @@ def evaluate_stage(parts, cfg, fold, share, log=None):
         m = fit({"tune"}, fold != f)
         for key in oof:
             p = parts[key]
-            oof[key][fold == f] = m.scores(p["X"][fold == f], p["items"][fold == f])
+            oof[key][fold == f] = ensemble_scores(m, p, fold == f)
     cv_hits = {key[0]: hit_mask(parts[key]["items"], o, parts[key]["gold"]) for key, o in oof.items()}
     m = fit({"tune"})
     hold_top, hold_rank = {}, {}
     for (a, b), p in parts.items():
         if b == "holdout":
-            s = m.scores(p["X"], p["items"])
+            s = ensemble_scores(m, p)
             hold_top[a] = top_items(p["items"], s)
             hold_rank[a] = gold_ranks(p["items"], s, np.asarray(p["gold"]))  # 1-based, inf = not a candidate
     hold_hits = {a: (t == np.asarray(parts[(a, "holdout")]["gold"])[:, None]).any(axis=1) for a, t in hold_top.items()}
