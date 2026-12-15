@@ -1,14 +1,10 @@
 {
  "id": "034",
- "commit": "18f8f08a1be8374b216757a0d7635e6d79daf645",
- "entry": "exp/run.sh",
- "args": [
-  "--stage-seenrev",
-  "--stage-seenrev-qrev",
-  "3"
- ],
- "timeout_min": 60,
+ "commit": "4bbf313725a2d9a3fbc5092099d5d7f1242823b3",
+ "entry": "exp/diag.sh",
+ "args": [],
+ "timeout_min": 40,
  "compare_to": "012",
- "note": "B: seenrev from the first 3 reviews of every query (no review-count signal) vs 012",
- "submitted_epoch": 1797312735
+ "note": "Diagnosis: 012/015/031/032 prediction comparison + seenrev review-count AUC (no predictions)",
+ "submitted_epoch": 1797315079
 }

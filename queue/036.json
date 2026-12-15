@@ -1,5 +1,14 @@
 {
  "id": "036",
- "op": "stop",
- "note": "end of batch 11 (seenrev B)"
+ "commit": "4bbf313725a2d9a3fbc5092099d5d7f1242823b3",
+ "entry": "exp/run.sh",
+ "args": [
+  "--stage-seenrev",
+  "--stage-seenrev-qrev",
+  "3"
+ ],
+ "timeout_min": 60,
+ "compare_to": "012",
+ "note": "B: seenrev from the first 3 reviews of every query vs 012",
+ "submitted_epoch": 1797315079
 }
