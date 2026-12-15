@@ -186,3 +186,14 @@ Why: the first reranker's own top-scored non-gold products on its *training* (fi
 false negatives (variants of the gold); pushing them down teaches r2 to separate products the labels cannot separate,
 which costs real queries. The bi-encoder same-category negatives were the better-calibrated hard set.
 Final configuration: 012 (holdout J 0.7584, Kaggle public 0.84268), reproduced byte-identically by reproduce.sh.
+
+## Batch 10: seen-review rare-word features (--stage-seenrev) KEPT — largest gain since v10
+031 (seed 42) J 0.7701 vs 012 0.7584 (dJ +0.0117, p_not_better 0.000): real 0.7545 -> 0.7680 (won 31 / lost 4),
+seen +0.95 pt, unseen -0.05 pt. 032 (seed 43) J 0.7708 vs 015 0.7591 (dJ +0.0117): real +1.65 pt (37/4), seen +0.6 pt,
+unseen -0.4 pt. Both seeds, same size.
+Why it works: real queries' gold is never a training product, and earlier analysis showed ~half of wrong top-1 picks
+were training products. Their own buyers' reviews now testify whether the query describes them: a training product
+whose reviews share no rare words with the query is demoted (real +1.4-1.7 pt); one whose reviews do share them is
+promoted (seen +0.6-1.0 pt). Leakage guards: references are exactly the last 2 reviews for every product (the proxy
+gold has 2), query and reference reviews are disjoint, features are shares (3- vs 5-review queries look alike),
+IDF from fit reviews only. Next: Kaggle check of ar/runs/031/test_final.csv, then reproduce.sh re-check.
