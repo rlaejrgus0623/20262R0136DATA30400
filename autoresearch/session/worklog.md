@@ -215,3 +215,10 @@ Next: variant B (--stage-seenrev-qrev 3: features from the first 3 reviews of ev
 - 035 A (--stage-seenrev-nofrac), 036 B (--stage-seenrev-qrev 3), 037 C (B + nofrac), all seed 42 vs 012. Report J and J_proxy = 0.54*unseen + 0.46*seen.
 - Test top-1 training-product share (012: 0.56) is a distribution-shift diagnostic only, not an acceptance criterion (user instruction).
 - 038 query-subsampling ensemble (--stage-seenrev-qrev 3 --stage-seenrev-qens 10): seenrev recomputed for each of the 10 3-review subsets of every 5-review query, every other feature fixed, final-stage raw scores averaged (score averaging, not feature averaging); trained as B. CPU only, no new GPU inference (all reranker scores come from the caches). Runs only if B looks promising; otherwise removed from the queue before it starts.
+
+## 034 diagnosis result (seenrev, 031/032 vs 012; 015 = seed noise)
+- 5-review parts (real holdout, test): 031 pushes training products down. top-10 train share real 0.341 -> 0.280, test 0.370 -> 0.306; training products dropped from top 10 per query 0.82 (real) / 0.84 (test) vs 0.14 / 0.11 for 015; mean rank shift of 012's training products +1.2 (015: +0.05); top-1 switched train -> other 9.1% (real) / 10.6% (test) vs ~1% for 015.
+- 3-review parts (seen, unseen proxy): the opposite, training products slightly up (top-10 train share +0.01, top-1 +0.5..1.6 pt).
+- Real holdout gold is never a training product, so demoting training products on 5-review queries is free J there; test has ~46% training golds -> Kaggle -0.56 pt. Seen gold top-10 only +1.0 pt (0.763 -> 0.773).
+- Review-count AUC from seenrev features only (query-grouped 5-fold CV): all 0.913, frac 0.890, no_frac 0.759, max 0.558, mean 0.560; controlled ~= pipeline (0.913 vs 0.914), so candidate composition is not the cause. Any-match share 0.72 (5 reviews) vs 0.63 (3 reviews).
+- Conclusion: A (drop frac) leaves AUC 0.76 -> not a fix. B/C (same 3 reviews for every query) remove the review-count signal by construction. General lesson: in this validation design, any feature whose distribution depends on the number of query reviews is a shortcut to "gold is not a training product".
