@@ -1459,6 +1459,31 @@ def run(args):
                         real_hit = results[chosen]["holdout_hits"]["real"]
                         for qq in range(4):
                             ar_aux[f"real_r10_len_q{qq + 1}"] = float(real_hit[quart == qq].mean())
+                        if args.ar_analysis:
+                            import analysis
+                            res_c = results[chosen]
+                            for part in ("real", "seen", "unseen"):
+                                rep_ = analysis.stage_report(ingredients[(part, "holdout")], weights,
+                                                             res_c["holdout_rank"][part])
+                                ar_aux[f"an.{part}"] = rep_
+                            use_x = parse_stage_variant(chosen[2])[1]
+                            ph = {kind: make_part(ingredients[(kind, "holdout")], chosen[0], chosen[1], use_x)
+                                  for kind in ("real", "unseen")}
+                            n_all = ph["real"]["X"].shape[2]
+                            n_extra = len(analysis.EXTRA_NAMES) if use_x else 0
+                            n_text = len(analysis.TEXT_NAMES) if text_matcher is not None else 0
+                            n_r2 = 4 if ingredients[("real", "holdout")].get("r2_full") is not None else 0
+                            n_base = n_all - n_extra - n_text - n_r2
+                            if text_matcher2 is None and seen_rev is None and not args.rerank2b and not args.rerank_rev:
+                                ar_aux["an.probe"] = analysis.length_probe(
+                                    ph["real"], ph["unseen"], analysis.feature_groups(n_base, n_extra, n_text, n_r2),
+                                    analysis.column_names(n_base, n_extra, n_text, n_r2))
+                            ar_aux["an.bias"] = analysis.known_bias(ph["real"], ph["unseen"],
+                                                                    res_c["holdout_scores"]["real"],
+                                                                    res_c["holdout_scores"]["unseen"], gold_fit)
+                            ar_aux["an.dup_real"] = analysis.duplicate_top1(
+                                np.asarray(res_c["holdout_top"]["real"])[:, 0], ingredients[("real", "holdout")]["gold"])
+                            log("Bottleneck analysis added to the autoresearch numbers")
                         ar_dump_preds(args.ar_dump, hold, results[chosen]["holdout_top"], item_ids, ar_aux)
 
                     cv, hold_r = results[chosen]["cv"], results[chosen]["holdout"]
@@ -1782,6 +1807,11 @@ def run(args):
         shutil.copy(args.output / f"{args.student_id}_final.csv", Path(args.ar_dump) / "test_final.csv")
         aux = json.loads((Path(args.ar_dump) / "aux.json").read_text())
         aux.update({"runtime_s": round(time.time() - run_began, 1), "n_test": len(test)})
+        if args.ar_analysis:
+            import analysis
+            with open(args.output / f"{args.student_id}_final.csv", newline="", encoding="utf-8") as fh:
+                top1 = [r[1] for r in list(csv.reader(fh))[1:] if r]
+            aux.update({f"an.dup_test.{k}": v for k, v in analysis.duplicate_top1(top1).items()})
         (Path(args.ar_dump) / "aux.json").write_text(json.dumps(aux, allow_nan=False))
     metrics.update({"final_model": str(final_source), "selected_method": selected,
                     "reranker": rerank_info, "test_fusion_weights": weights_test,
@@ -1886,6 +1916,9 @@ def main():
     parser.add_argument("--stage-seenrev-qrev", type=int, default=0,
                         help="SeenReviewMatcher: use only the first N reviews of every query (3 = the proxy's "
                              "length, so the features cannot reveal the query's review count); 0 = all.")
+    parser.add_argument("--ar-analysis", action="store_true",
+                        help="With --ar-dump: add bottleneck analysis numbers (stage-wise recall, error "
+                             "decomposition, model complementarity, review-count probe) to aux.json.")
     parser.add_argument("--stage-seenrev-qens", type=int, default=0,
                         help="With --stage-seenrev-qrev 3: average the final-stage raw scores over this many "
                              "3-review subsets of every 5-review query (10 = all), seenrev features recomputed "

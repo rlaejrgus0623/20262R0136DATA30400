@@ -841,16 +841,18 @@ def evaluate_stage(parts, cfg, fold, share, log=None):
             oof[key][fold == f] = ensemble_scores(m, p, fold == f)
     cv_hits = {key[0]: hit_mask(parts[key]["items"], o, parts[key]["gold"]) for key, o in oof.items()}
     m = fit({"tune"})
-    hold_top, hold_rank = {}, {}
+    hold_top, hold_rank, hold_scores = {}, {}, {}
     for (a, b), p in parts.items():
         if b == "holdout":
             s = ensemble_scores(m, p)
+            hold_scores[a] = s
             hold_top[a] = top_items(p["items"], s)
             hold_rank[a] = gold_ranks(p["items"], s, np.asarray(p["gold"]))  # 1-based, inf = not a candidate
     hold_hits = {a: (t == np.asarray(parts[(a, "holdout")]["gold"])[:, None]).any(axis=1) for a, t in hold_top.items()}
     return {"cv": {a: float(h.mean()) for a, h in cv_hits.items()},
             "holdout": {a: float(h.mean()) for a, h in hold_hits.items()},
-            "cv_hits": cv_hits, "holdout_hits": hold_hits, "holdout_top": hold_top, "holdout_rank": hold_rank}
+            "cv_hits": cv_hits, "holdout_hits": hold_hits, "holdout_top": hold_top, "holdout_rank": hold_rank,
+            "holdout_scores": hold_scores}
 
 
 def paired(hits, base_hits):
