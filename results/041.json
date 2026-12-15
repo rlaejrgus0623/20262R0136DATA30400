@@ -1,0 +1,58 @@
+{
+ "aux": {},
+ "commit": "9554593b9b11489cb1cf1dc75efdfdf48acabb56",
+ "dropped": 0,
+ "env": {
+  "cuda": "True",
+  "gpu": "NVIDIA L4",
+  "lightgbm": "4.7.0",
+  "numpy": "2.2.6",
+  "python": "3.10.20",
+  "sklearn": "1.7.2",
+  "torch": "2.10.0+cu128",
+  "transformers": "4.51.3"
+ },
+ "error": {
+  "exception": "google.protobuf.runtime_version.VersionError",
+  "flags": {
+   "killed": 0,
+   "oom": 0
+  },
+  "frames": [
+   {
+    "file": "retrieval.py",
+    "func": "<module>",
+    "line": 2237
+   },
+   {
+    "file": "retrieval.py",
+    "func": "main",
+    "line": 2233
+   },
+   {
+    "file": "retrieval.py",
+    "func": "run",
+    "line": 1354
+   }
+  ],
+  "library_frames": 11,
+  "phase": "experiment"
+ },
+ "id": "041",
+ "metrics": {},
+ "status": "crash",
+ "timing": {
+  "exit_code": 1,
+  "finished_epoch": 1797333716,
+  "gpu_peak_mb": 1252,
+  "run_s": 368.5
+ },
+ "worker": {
+  "bench": "41099797ac538db1",
+  "evaluate": "7ba426c77f4233d4",
+  "firewall": "c9c589751fe6f06c",
+  "head": "992f2c774a56",
+  "version": "1",
+  "worker": "727c202186d03fce"
+ }
+}
