@@ -75,10 +75,29 @@ def stage_report(ing, weights, final_rank):
         models["minilm"] = _ranks(it, np.where(valid, ing["ces_full"][1], -np.inf), gold)
     if ing.get("r2_full") is not None:
         models["r2"] = _ranks(it, np.where(valid, ing["r2_full"], -np.inf), gold)
+    if ing.get("r2c_full") is not None:
+        models["r2c"] = _ranks(it, np.where(valid, ing["r2c_full"], -np.inf), gold)
+    # queries the final stage ranks 11-30: is the gold inside the first reranker's top 30 (what a second
+    # pass scores), i.e. reachable by a better second-pass model?
+    mid = (rf > 10) & (rf <= 30)
+    e = models["electra"]
+    out["f11_30"] = {"n": int(mid.sum()), "in_electra30": int((mid & (e <= 30)).sum()),
+                     "electra_le10": int((mid & (e <= 10)).sum()), "electra_11_30": int((mid & (e > 10) & (e <= 30)).sum()),
+                     "electra_gt30": int((mid & (e > 30)).sum())}
+    if "r2" in models:
+        out["f11_30"]["r2_le10"] = int((mid & (models["r2"] <= 10)).sum())
+    if "r2" in models and "r2c" in models:
+        a, b = models["r2"] <= 10, models["r2c"] <= 10
+        out["r2_vs_r2c"] = {"r2_r10": round(float(a.mean()), 4), "r2c_r10": round(float(b.mean()), 4),
+                            "r2_only": int((a & ~b).sum()), "r2c_only": int((~a & b).sum()),
+                            "oracle_r10": round(float((a | b).mean()), 4),
+                            "r2_r1": round(float(np.mean(models["r2"] <= 1)), 4),
+                            "r2c_r1": round(float(np.mean(models["r2c"] <= 1)), 4),
+                            "corr": round(float(np.corrcoef(a, b)[0, 1]), 3) if a.std() > 0 and b.std() > 0 else 0.0}
     out["model_r10"] = {m: round(float(np.mean(r <= 10)), 4) for m, r in models.items()}
     out["model_r100"] = {m: round(float(np.mean(r <= 100)), 4) for m, r in models.items()
                          if m in ("bm25", "finetuned", "character", "category", "fused")}
-    comp = [m for m in ("bm25", "finetuned", "fused", "electra", "minilm", "r2", "final") if m in models]
+    comp = [m for m in ("bm25", "finetuned", "fused", "electra", "minilm", "r2", "r2c", "final") if m in models]
     hits = {m: models[m] <= 10 for m in comp}
     H = np.stack([hits[m] for m in comp], axis=1)
     out["oracle_r10"] = round(float(H.any(axis=1).mean()), 4)
@@ -91,7 +110,7 @@ def stage_report(ing, weights, final_rank):
     return out
 
 
-def feature_groups(n_base, n_extra, n_text, n_r2):
+def feature_groups(n_base, n_extra, n_text, n_r2, n_r2c=0):
     """Column groups of the final-stage matrix in make_part order: stage_matrix, +x, text, second pass."""
     g = {"channels": list(range(0, 8)), "meta": list(range(8, 13)), "rerankers": [13, 14],
          "struct": list(range(15, 21))}
@@ -105,14 +124,18 @@ def feature_groups(n_base, n_extra, n_text, n_r2):
     if n_r2:
         g["r2"] = list(range(c, c + n_r2))
         c += n_r2
+    if n_r2c:
+        g["r2c"] = list(range(c, c + n_r2c))
+        c += n_r2c
     g["all"] = list(range(c))
     return g
 
 
-def column_names(n_base, n_extra, n_text, n_r2):
+def column_names(n_base, n_extra, n_text, n_r2, n_r2c=0):
     names = list(STAGE_BASE) + list(STRUCT)
     names += [f"ctx{j}" for j in range(n_base - len(names))]
     names += list(EXTRA_NAMES)[:n_extra] + list(TEXT_NAMES)[:n_text] + ["r2_z", "r2_rank", "r2_gap", "r2_scored"][:n_r2]
+    names += ["r2c_z", "r2c_rank", "r2c_gap", "r2c_scored"][:n_r2c]
     return names
 
 

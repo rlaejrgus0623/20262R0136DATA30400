@@ -307,6 +307,83 @@ def budget_tokens(tokenizer, groups, max_length):
     return out
 
 
+def _load_bin_as_safetensors(source, options):
+    """Last resort for a hub model with only pytorch_model.bin: read the state dict with
+    torch.load(weights_only=True) (safe), save it as safetensors in a local folder and load that."""
+    from huggingface_hub import snapshot_download
+    from safetensors.torch import save_file
+    folder = Path(snapshot_download(source, allow_patterns=["*.json", "*.model", "*.txt", "pytorch_model.bin"]))
+    local = Path(os.environ.get("HF_HOME", Path.home() / ".cache")) / "converted" / slug(source)
+    if not (local / "model.safetensors").exists():
+        local.mkdir(parents=True, exist_ok=True)
+        state = torch.load(folder / "pytorch_model.bin", map_location="cpu", weights_only=True)
+        save_file({k: v.contiguous() for k, v in state.items()}, str(local / "model.safetensors"))
+        for f in folder.iterdir():
+            if f.name != "pytorch_model.bin" and f.is_file():
+                shutil.copy(f, local / f.name)
+    log(f"Loaded {source} from its pytorch_model.bin (converted to {local})")
+    return AutoModelForSequenceClassification.from_pretrained(local, num_labels=1, use_safetensors=True,
+                                                              local_files_only=True)
+
+
+def profile_reranker(r, queries, products, gold, negatives, group, batch, lr, steps, total_steps, rng,
+                     ckpt_off_from=None):
+    """The train_reranker step (listwise CE, gold in column 0) for `steps` steps with the schedule of a full
+    run of `total_steps` steps: loss per 20-step window, training pairs/s and peak VRAM, then (optionally)
+    the same without gradient checkpointing."""
+    optimizer = torch.optim.AdamW(r.model.parameters(), lr=lr, weight_decay=0.01)
+    scheduler = get_linear_schedule_with_warmup(optimizer, int(0.1 * total_steps), max(total_steps, 1))
+    cuda = r.device.type == "cuda"
+    if cuda:
+        torch.cuda.reset_peak_memory_stats()
+    r.model.train()
+    order = rng.permutation(len(gold))
+    losses, times, out = [], [], {}
+    phase_start = 0
+    for step in range(steps):
+        if ckpt_off_from is not None and step == ckpt_off_from:
+            out["ckpt_on_pairs_s"] = round(batch * group * (len(times) - 5) / max(sum(times[5:]), 1e-9), 1)
+            out["ckpt_on_peak_gb"] = round(torch.cuda.max_memory_allocated() / 2 ** 30, 2) if cuda else 0.0
+            r.model.gradient_checkpointing_disable()
+            if cuda:
+                torch.cuda.reset_peak_memory_stats()
+            phase_start = len(times)
+        rows = order[(step * batch) % len(order):][:batch]
+        items = np.stack([np.r_[gold[i], rng.choice(negatives[i], size=group - 1,
+                                                     replace=len(negatives[i]) < group - 1)] for i in rows])
+        if cuda:
+            torch.cuda.synchronize()
+        t0 = time.time()
+        try:
+            logits = r.logits([queries[i] for i in rows for _ in range(group)],
+                              [products[i] for i in items.ravel()]).reshape(len(rows), group)
+            loss = F.cross_entropy(logits, torch.zeros(len(rows), dtype=torch.long, device=r.device))
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(r.model.parameters(), 1.0)
+            optimizer.step()
+            scheduler.step()
+        except torch.cuda.OutOfMemoryError:
+            out["ckpt_off_oom"] = 1
+            optimizer.zero_grad(set_to_none=True)
+            torch.cuda.empty_cache()
+            break
+        if cuda:
+            torch.cuda.synchronize()
+        times.append(time.time() - t0)
+        losses.append(float(loss.detach()))
+    t = times[phase_start + 5:]
+    key = "ckpt_off" if ckpt_off_from is not None and phase_start else "ckpt_on"
+    if t:
+        out[f"{key}_pairs_s"] = round(batch * group * len(t) / max(sum(t), 1e-9), 1)
+        out[f"{key}_peak_gb"] = round(torch.cuda.max_memory_allocated() / 2 ** 30, 2) if cuda else 0.0
+    out["loss"] = {f"w{i // 20:02d}": round(float(np.mean(losses[i:i + 20])), 4) for i in range(0, len(losses), 20)}
+    out["steps_done"] = len(losses)
+    out["chance_loss"] = round(float(np.log(group)), 4)
+    del optimizer
+    return out
+
+
 class Reranker:
     """Cross-encoder: reads [CLS] reviews [SEP] product [SEP] together and outputs one score."""
 
@@ -333,7 +410,7 @@ class Reranker:
                 except (OSError, EnvironmentError):
                     continue
             if model is None:
-                raise
+                model = _load_bin_as_safetensors(source, options)
         if args.rerank_grad_checkpointing:
             model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         self.model = model.to(device)
@@ -926,6 +1003,7 @@ def run(args):
     stage_choice = stage_base = stage_base_choice = None
     stage_reranker2 = stage_r2_tag = None
     stage_reranker2b = stage_r2b_tag = None
+    stage_reranker2c = stage_r2c_tag = stage_c_queries = stage_c_products = None
     stage_rev_scores = None
     stage_weights, stage_seen = None, {n: 0.0 for n in seen_names}
     if args.rerank:
@@ -934,7 +1012,7 @@ def run(args):
             return r.to_bf16() if args.rerank_bf16 else r
 
         def train_reranker2(init, rq, q_dense, docs, gold, rows, cat, tag_parts, label, products=None, out_dir=None,
-                            neg_source="dense"):
+                            neg_source="dense", group=None, lr=None, profile=0):
             """Second-pass reranker: `init` continued on (rq, gold) with the bi-encoder's top candidates of the
             gold's predicted category as negatives. Cached by a fingerprint of the recipe and its inputs."""
             tag = fingerprint(train_reranker, Reranker.logits, Reranker.products, budget_tokens, str(init),
@@ -957,7 +1035,7 @@ def run(args):
                     if pred is not None:
                         g = c2i.get(rows[row_i]["category_path"], -1)
                         cand = np.r_[cand[pred[cand] == g], cand[pred[cand] != g]]
-                    negs.append(np.asarray(cand[:max(2 * args.rerank2_group, 16)]))
+                    negs.append(np.asarray(cand[:max(2 * (group or args.rerank2_group), 16)]))
                 if neg_source != "dense":
                     # Negatives the first reranker itself ranks highest: score the bi-encoder's top
                     # `neg_pool` non-gold products of every fit query with the first reranker and put
@@ -975,19 +1053,68 @@ def run(args):
                         negs[row_i] = np.r_[head, tail][:keep]
                 a2 = argparse.Namespace(**vars(args))
                 a2.rerank_group, a2.rerank_batch, a2.rerank_grad_checkpointing = (
-                    args.rerank2_group, args.rerank2_batch, True)
+                    group or args.rerank2_group, args.rerank2_batch, True)
                 r2 = Reranker(init, device, a2)
+                if profile:
+                    profile_and_exit(r2, rq, products, gold, negs, a2, lr or args.rerank2_lr, profile)
                 log(f"Training the second-pass reranker{label} from {init} on {len(rq)} queries "
                     f"({args.rerank2_epochs} epoch(s), group {args.rerank2_group}, same-category negatives first)...")
                 train_reranker(r2, rq, rerank_products if products is None else products, gold, negs, a2,
                                np.random.default_rng(SEED + 7),
-                               lambda epoch: None, epochs=args.rerank2_epochs, lr=args.rerank2_lr)
+                               lambda epoch: None, epochs=args.rerank2_epochs, lr=lr or args.rerank2_lr)
                 r2.save(out)
                 del r2
                 torch.cuda.empty_cache() if torch.cuda.is_available() else None
                 ar_aux["rerank2" + label.strip().replace(" ", "_").replace("(", "").replace(")", "") + "_train_s"] = \
                     round(time.time() - began_r2, 1)
             return out, tag
+
+        def profile_and_exit(r_new, rq_new, products_new, gold, negs, a2, lr_new, steps):
+            """--rerank2c-profile: measure the new second-pass model (and the ELECTRA recipe for calibration)
+            on the real data, estimate the full run, write the numbers to aux.json and stop."""
+            total = args.rerank2_epochs * ((len(gold) + a2.rerank_batch - 1) // a2.rerank_batch)
+            g = a2.rerank_group
+            prof = {"group": g, "batch": a2.rerank_batch, "lr": lr_new, "full_steps": total,
+                    "gpu_total_gb": round(torch.cuda.get_device_properties(0).total_memory / 2 ** 30, 1)
+                    if torch.cuda.is_available() else 0.0}
+            prof["new"] = profile_reranker(r_new, rq_new, products_new, gold, negs, g, a2.rerank_batch, lr_new,
+                                           steps, total, np.random.default_rng(SEED + 7),
+                                           ckpt_off_from=int(steps * 0.75))
+            n_inf = min(300, len(rq_new))
+            items_inf = np.stack([np.r_[gold[i], negs[i][:15]] for i in range(n_inf)])
+            r_new.model.gradient_checkpointing_disable()
+            r_new.to_bf16()
+            t0 = time.time()
+            rerank_scores(r_new, rq_new, products_new, items_inf, label="profile (new model)")
+            prof["new"]["infer_pairs_s"] = round(items_inf.size / max(time.time() - t0, 1e-9), 1)
+            del r_new
+            torch.cuda.empty_cache() if torch.cuda.is_available() else None
+            r_old = Reranker(args.rerank2_init or args.rerank_model, device, a2)
+            prof["electra"] = profile_reranker(r_old, rerank_queries[0], rerank_products, gold, negs, g,
+                                               a2.rerank_batch, args.rerank2_lr, min(60, steps), total,
+                                               np.random.default_rng(SEED + 7))
+            r_old.model.gradient_checkpointing_disable()
+            r_old.to_bf16()
+            t0 = time.time()
+            rerank_scores(r_old, rerank_queries[0], rerank_products, items_inf, label="profile (ELECTRA)")
+            prof["electra"]["infer_pairs_s"] = round(items_inf.size / max(time.time() - t0, 1e-9), 1)
+            # full-run estimates (minutes): training at the measured speed; second-pass scoring of the top 30 of
+            # the validation parts (real + seen + unseen proxy for tune and holdout) and of the test queries
+            n_val = 3 * (len(review_groups[1]) + len(review_groups[2]))
+            pairs_inf = args.rerank2_topk * (n_val + len(review_groups[3]))
+            for key in ("new", "electra"):
+                for ck in ("ckpt_on", "ckpt_off"):
+                    sp = prof[key].get(f"{ck}_pairs_s")
+                    if sp:
+                        prof[key][f"est_train_min_{ck}"] = round(total * a2.rerank_batch * g / sp / 60, 1)
+                prof[key]["est_infer_min"] = round(pairs_inf / max(prof[key]["infer_pairs_s"], 1e-9) / 60, 1)
+            prof["infer_pairs"] = pairs_inf
+            ar_aux["profile"] = prof
+            if args.ar_dump:
+                Path(args.ar_dump).mkdir(parents=True, exist_ok=True)
+                (Path(args.ar_dump) / "aux.json").write_text(json.dumps(ar_aux, allow_nan=False))
+            log(f"Profile written ({json.dumps(prof)}); stopping as asked (--rerank2c-profile)")
+            raise SystemExit(0)
 
         ce_sfx = cache_suffix("ce", fingerprint(budget_tokens, Reranker.products, Reranker.logits, clean, reviews,
                                                  metadata, args.rerank_query_length, args.rerank_product_length))
@@ -1221,6 +1348,32 @@ def run(args):
                                                                       args.rerank_rev_length), " (per review)")
                         reranker_rev = make_reranker(rev_dir)
 
+                    reranker2c, r2c_tag, c_products, c_queries, c_tok = None, None, None, None, None
+                    if args.rerank2c:
+                        c_tok = Reranker.__new__(Reranker)
+                        c_tok.tokenizer = AutoTokenizer.from_pretrained(args.rerank2c, local_files_only=args.local_files_only)
+                        c_products = Reranker.products(c_tok, fields, args.rerank_product_length)
+                        c_queries = [budget_tokens(c_tok.tokenizer, g, args.rerank_query_length) for g in review_groups]
+                        q_fit2 = fit_q if fit_q is not None else encode(model, tokenizer, query_tokens[0], args, device,
+                                                                        "validation fit queries")
+                        r2c_dir, r2c_tag = train_reranker2(
+                            args.rerank2c, c_queries[0], q_fit2, val_docs, gold_fit, fit, category,
+                            (str(val_source), split_fp, "c", args.rerank2c_group, args.rerank2c_lr), " (c)",
+                            products=c_products, group=args.rerank2c_group, lr=args.rerank2c_lr,
+                            profile=args.rerank2c_profile)
+                        log(f"Second-pass reranker c: {r2c_dir} ({r2c_tag})")
+                        reranker2c = make_reranker(r2c_dir)
+
+                    def r2c_scores(groups, queries_tok, items_full, first_scores, label):
+                        if reranker2c is None:
+                            return None
+                        qt = queries_tok if queries_tok is not None else budget_tokens(
+                            c_tok.tokenizer, groups, args.rerank_query_length)
+                        top = top_by_score(items_full, first_scores, args.rerank2_topk)
+                        sc = rerank_scores(reranker2c, qt, c_products, top, label=f"{label} (2nd pass c)",
+                                           cache=args.output / "ce" / f"{label}_r2c_{r2c_tag}")
+                        return lookup_scores(top, sc, items_full, missing="-inf")
+
                     def rev_scores(groups, items_full, first_scores, label):
                         """(max, mean) over a query's reviews of the per-review scores of the top-K candidates
                         (-inf elsewhere), or None."""
@@ -1283,6 +1436,8 @@ def run(args):
                             ces_full=ces_u, gold=gold_s, known=gold_fit, known_rows=fit, ctx=q_ctx[idx], groups=review_groups[idx],
                             r2_full=r2_scores(rerank_queries[idx], it_u, ces_u[0], label),
                             r2b_full=r2b_scores(extra_queries[idx] if extra else None, it_u, ces_u[0], label),
+                            r2c_full=r2c_scores(review_groups[idx], c_queries[idx] if c_queries else None, it_u,
+                                                ces_u[0], label),
                             rev_full=rev_scores(review_groups[idx], it_u, ces_u[0], label))
                     for label, px in proxy.items():
                         idx = 1 if label == "tune" else 2
@@ -1308,6 +1463,7 @@ def run(args):
                             ces_full=ces_u, gold=px["gold"], known=known, known_rows=fit + rows, ctx=ctx_p, groups=px["groups"],
                             r2_full=r2_scores(rq, it_u, ces_u[0], f"proxy_{label}"),
                             r2b_full=r2b_scores(rq2, it_u, ces_u[0], f"proxy_{label}"),
+                            r2c_full=r2c_scores(px["groups"], None, it_u, ces_u[0], f"proxy_{label}"),
                             rev_full=rev_scores(px["groups"], it_u, ces_u[0], f"proxy_{label}"))
                         if u_share > 0:
                             # the same proxy queries with nothing known about their gold: 3-review
@@ -1321,6 +1477,7 @@ def run(args):
                                 ces_full=ces_v, gold=px["gold"], known=gold_fit, known_rows=fit, ctx=ctx_p, groups=px["groups"],
                                 r2_full=r2_scores(rq, it_v, ces_v[0], f"proxy_{label}"),
                                 r2b_full=r2b_scores(rq2, it_v, ces_v[0], f"proxy_{label}"),
+                                r2c_full=r2c_scores(px["groups"], None, it_v, ces_v[0], f"proxy_{label}"),
                                 rev_full=rev_scores(px["groups"], it_v, ces_v[0], f"proxy_{label}"))
 
                     def make_part(ing, d, m, with_extra):
@@ -1356,6 +1513,9 @@ def run(args):
                         if ing.get("r2b_full") is not None:
                             X = np.concatenate([X, second_pass_features(
                                 lookup_scores(ing["items_full"], ing["r2b_full"], it))], axis=2)
+                        if ing.get("r2c_full") is not None:
+                            X = np.concatenate([X, second_pass_features(
+                                lookup_scores(ing["items_full"], ing["r2c_full"], it))], axis=2)
                         if ing.get("rev_full") is not None:
                             X = np.concatenate([X] + [second_pass_features(lookup_scores(ing["items_full"], v, it))
                                                       for v in ing["rev_full"]], axis=2)
@@ -1465,6 +1625,9 @@ def run(args):
                             for part in ("real", "seen", "unseen"):
                                 rep_ = analysis.stage_report(ingredients[(part, "holdout")], weights,
                                                              res_c["holdout_rank"][part])
+                                if part != "real":  # keep within the 400-number firewall limit
+                                    rep_.pop("corr", None)
+                                    rep_.pop("model_r100", None)
                                 ar_aux[f"an.{part}"] = rep_
                             use_x = parse_stage_variant(chosen[2])[1]
                             ph = {kind: make_part(ingredients[(kind, "holdout")], chosen[0], chosen[1], use_x)
@@ -1473,11 +1636,13 @@ def run(args):
                             n_extra = len(analysis.EXTRA_NAMES) if use_x else 0
                             n_text = len(analysis.TEXT_NAMES) if text_matcher is not None else 0
                             n_r2 = 4 if ingredients[("real", "holdout")].get("r2_full") is not None else 0
-                            n_base = n_all - n_extra - n_text - n_r2
+                            n_r2c = 4 if ingredients[("real", "holdout")].get("r2c_full") is not None else 0
+                            n_base = n_all - n_extra - n_text - n_r2 - n_r2c
                             if text_matcher2 is None and seen_rev is None and not args.rerank2b and not args.rerank_rev:
                                 ar_aux["an.probe"] = analysis.length_probe(
-                                    ph["real"], ph["unseen"], analysis.feature_groups(n_base, n_extra, n_text, n_r2),
-                                    analysis.column_names(n_base, n_extra, n_text, n_r2))
+                                    ph["real"], ph["unseen"],
+                                    analysis.feature_groups(n_base, n_extra, n_text, n_r2, n_r2c),
+                                    analysis.column_names(n_base, n_extra, n_text, n_r2, n_r2c))
                             ar_aux["an.bias"] = analysis.known_bias(ph["real"], ph["unseen"],
                                                                     res_c["holdout_scores"]["real"],
                                                                     res_c["holdout_scores"]["unseen"], gold_fit)
@@ -1535,6 +1700,8 @@ def run(args):
                         stage_gbdt = None
                     stage_reranker2, stage_r2_tag = reranker2, r2_tag
                     stage_reranker2b, stage_r2b_tag = reranker2b, r2b_tag
+                    stage_reranker2c, stage_r2c_tag, stage_c_queries = reranker2c, r2c_tag, c_queries
+                    stage_c_products = c_products
                     stage_rev_scores = rev_scores
                     del ingredients
         else:
@@ -1740,6 +1907,12 @@ def run(args):
             rev_test = None
             if stage_rev_scores is not None:
                 rev_test = stage_rev_scores(review_groups[3], items_full, ces_full[0], "test")
+            r2c_test = None
+            if stage_reranker2c is not None:
+                top_c = top_by_score(items_full, ces_full[0], args.rerank2_topk)
+                sc_c = rerank_scores(stage_reranker2c, stage_c_queries[3], stage_c_products, top_c,
+                                     label="test (2nd pass c)", cache=args.output / "ce" / f"test_r2c_{stage_r2c_tag}")
+                r2c_test = lookup_scores(top_c, sc_c, items_full, missing="-inf")
             r2b_test = None
             if stage_reranker2b is not None and extra is not None:
                 top_b = top_by_score(items_full, ces_full[0], args.rerank2_topk)
@@ -1774,6 +1947,8 @@ def run(args):
                     X_g = np.concatenate([X_g, second_pass_features(lookup_scores(items_full, r2_test, items_g))], axis=2)
                 if r2b_test is not None:
                     X_g = np.concatenate([X_g, second_pass_features(lookup_scores(items_full, r2b_test, items_g))], axis=2)
+                if r2c_test is not None:
+                    X_g = np.concatenate([X_g, second_pass_features(lookup_scores(items_full, r2c_test, items_g))], axis=2)
                 if rev_test is not None:
                     X_g = np.concatenate([X_g] + [second_pass_features(lookup_scores(items_full, v, items_g))
                                                   for v in rev_test], axis=2)
@@ -1916,6 +2091,16 @@ def main():
     parser.add_argument("--stage-seenrev-qrev", type=int, default=0,
                         help="SeenReviewMatcher: use only the first N reviews of every query (3 = the proxy's "
                              "length, so the features cannot reveal the query's review count); 0 = all.")
+    parser.add_argument("--rerank2c", default=None,
+                        help="An independent second-pass cross-encoder from this model (e.g. microsoft/deberta-v3-base), "
+                             "trained with the --rerank2 recipe on its own tokenizer; its scores of the first "
+                             "reranker's top --rerank2-topk become extra final-stage features (the ELECTRA second "
+                             "pass is kept).")
+    parser.add_argument("--rerank2c-group", type=int, default=8)
+    parser.add_argument("--rerank2c-lr", type=float, default=2e-5)
+    parser.add_argument("--rerank2c-profile", type=int, default=0,
+                        help="Train --rerank2c for this many steps only, measure speed / VRAM / loss (and the ELECTRA "
+                             "recipe for calibration), write them to aux.json and stop.")
     parser.add_argument("--ar-analysis", action="store_true",
                         help="With --ar-dump: add bottleneck analysis numbers (stage-wise recall, error "
                              "decomposition, model complementarity, review-count probe) to aux.json.")
