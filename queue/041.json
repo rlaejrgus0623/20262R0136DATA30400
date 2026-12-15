@@ -1,5 +1,15 @@
 {
  "id": "041",
- "op": "stop",
- "note": "stop after the bottleneck analysis"
+ "commit": "9554593b9b11489cb1cf1dc75efdfdf48acabb56",
+ "entry": "exp/run.sh",
+ "args": [
+  "--rerank2c",
+  "microsoft/deberta-v3-base",
+  "--rerank2c-profile",
+  "200"
+ ],
+ "timeout_min": 60,
+ "compare_to": "012",
+ "note": "GPU profile: DeBERTa-v3-base second pass, 200 steps (VRAM, pairs/s, loss) + ELECTRA calibration; no predictions",
+ "submitted_epoch": 1797330714
 }
