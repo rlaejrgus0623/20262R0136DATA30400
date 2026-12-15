@@ -8,8 +8,8 @@
 # Nothing here may print or copy review text: the run log stays on the data machine, and only the
 # firewall-checked numbers go back.
 #
-# Incumbent: v10 configuration + second-pass reranker (run 010) + TextMatcher (012/015) + rare-word overlap with
-# training reviews of training-product candidates (031/032; holdout J 0.7701 at seed 42, 0.7708 at seed 43).
+# Incumbent: v10 configuration + second-pass reranker (run 010) + TextMatcher features (runs 012/015;
+# holdout J 0.7584 at seed 42, Kaggle public 0.84268).
 set -euo pipefail
 : "${AR_OUT:?}" "${AR_CACHE:?}" "${AR_PROJECT:?}"
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
@@ -54,7 +54,7 @@ python retrieval.py --data data --student-id "$SID" \
   --neighbor --meta --era-knn --stage-model gbdt --seen-candidates 10 \
   --rerank --rerank-model outputs_v4/reranker --rerank-epochs 0 --rerank-bf16 --rerank-depth 100 \
   --rerank-test-model outputs_v5/reranker_full --rerank-extra outputs_v3b/reranker --rerank-weights \
-  --stage-depths 100 --stage-variants gbdt_bag+x --rerank2 --stage-text --stage-seenrev \
+  --stage-depths 100 --stage-variants gbdt_bag+x --rerank2 --stage-text \
   --cache-dir "$AR_CACHE/e5" --pool-cache "$AR_CACHE/pools" --output "$OUT" --ar-dump "$AR_OUT" "$@"
 
 # Keep newly computed test candidate pools for later runs.

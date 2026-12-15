@@ -197,3 +197,15 @@ whose reviews share no rare words with the query is demoted (real +1.4-1.7 pt); 
 promoted (seen +0.6-1.0 pt). Leakage guards: references are exactly the last 2 reviews for every product (the proxy
 gold has 2), query and reference reviews are disjoint, features are shares (3- vs 5-review queries look alike),
 IDF from fit reviews only. Next: Kaggle check of ar/runs/031/test_final.csv, then reproduce.sh re-check.
+
+## Kaggle REFUTES 031/032: public 0.83664 / 0.83744 vs 012 0.84268 (-0.6 / -0.5 pt) -> discarded, final stays 012
+Validation +1.17 pt was a review-count shortcut (flagged in review before the Kaggle result): the final stage trains on
+real queries (5 reviews, gold never a training product) and proxy queries (3 reviews, gold seen or unseen). seenrev
+features are computed over all query reviews, so their values differ by review count (overlap share in fifths vs
+thirds; max/mean over 5 vs 3 reviews). The model could detect 5-review queries and learn "in 5-review queries,
+training-product candidates are wrong" -> real +1.35-1.65 pt on validation, but every test query has 5 reviews and
+~46% have a training-product gold, so test drops. Tell-tale in the numbers: the count-matched metric
+J_proxy = 0.54*R(unseen proxy) + 0.46*R(seen proxy), which compares 3-review queries only, moved only +0.42 / +0.06 pt
+(unseen proxy -0.05 / -0.4 pt) while real jumped. Rule from now on: any feature that touches training-product
+candidates must be computed from the same number of reviews for every query, and is judged on J_proxy as well as J.
+Next: variant B (--stage-seenrev-qrev 3: features from the first 3 reviews of every query).

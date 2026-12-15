@@ -911,7 +911,8 @@ def run(args):
     ar_aux = {"setup_s": round(time.time() - run_began, 1)}
     text_matcher = TextMatcher(fields) if args.stage_text else None
     text_matcher2 = TextMatcher2(fields) if args.stage_text2 else None
-    seen_rev = (SeenReviewMatcher([[clean(r["text"]) for r in row["reviews"]] for row in fit])
+    seen_rev = (SeenReviewMatcher([[clean(r["text"]) for r in row["reviews"]] for row in fit],
+                                  query_reviews=args.stage_seenrev_qrev)
                 if args.stage_seenrev else None)
     seen_rev_refs = {}
 
@@ -1866,6 +1867,9 @@ def main():
     parser.add_argument("--stage-seenrev", action="store_true",
                         help="Learned final stage: rare-word overlap between the query's reviews and the last 2 "
                              "training reviews of training-product candidates (SeenReviewMatcher).")
+    parser.add_argument("--stage-seenrev-qrev", type=int, default=0,
+                        help="SeenReviewMatcher: use only the first N reviews of every query (3 = the proxy's "
+                             "length, so the features cannot reveal the query's review count); 0 = all.")
     parser.add_argument("--stage-text2", action="store_true",
                         help="Learned final stage: add TextMatcher2 features (best single review's overlap, bigrams, "
                              "per-field overlap, model-like tokens).")

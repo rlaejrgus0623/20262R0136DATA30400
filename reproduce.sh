@@ -15,7 +15,7 @@
 #      skipped when outputs_r2/ holds the downloaded model), lexical-evidence features (TextMatcher), learned
 #      final stage (bagged gradient-boosted trees + candidate-relative features)
 #                                                                     -> outputs_final/<ID>_final.csv (~5 h)
-# Final configuration: run 031 (validation J 0.7701; run 012 without --stage-seenrev: J 0.7584, public LB 0.84268).
+# This is the configuration of the final Kaggle submission (validation J 0.7584, public LB 0.84268).
 #
 # REUSE_CACHE=<dir>: reuse reranker scores / encodings / candidate pools computed earlier with the same code
 # (keys include the model paths and a fingerprint of the code), e.g. to re-check a finished run quickly.
@@ -100,7 +100,7 @@ python retrieval.py --data "$DATA" --student-id "$STUDENT_ID" \
   --neighbor --meta --era-knn --stage-model gbdt --seen-candidates 10 \
   --rerank --rerank-model outputs_v4/reranker --rerank-epochs 0 --rerank-bf16 --rerank-depth 100 \
   --rerank-test-model outputs_v5/reranker_full ${EXTRA[@]+"${EXTRA[@]}"} --rerank-weights \
-  --stage-depths 100 --stage-variants gbdt_bag+x --rerank2 --rerank2-dir outputs_r2 --stage-text --stage-seenrev \
+  --stage-depths 100 --stage-variants gbdt_bag+x --rerank2 --rerank2-dir outputs_r2 --stage-text \
   "${CACHE_ARGS[@]}" --output outputs_final > reproduce_final.log 2>&1
 python check_submission.py "outputs_final/${STUDENT_ID}_final.csv" --data "$DATA"
 echo "Done: outputs_final/${STUDENT_ID}_final.csv"
