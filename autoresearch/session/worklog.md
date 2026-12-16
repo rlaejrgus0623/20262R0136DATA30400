@@ -251,3 +251,15 @@ Next: variant B (--stage-seenrev-qrev 3: features from the first 3 reviews of ev
 - Synthetic checks: default byte-identical to 012; weight 0 -> identical top 10 and byte-identical CSV;
   competition penalty == brute force; retrieval --postproc reproduces the study's test CSV byte for byte.
 - Kaggle public is NOT used to tune; at most one confirmation submission of the selected setting.
+
+## Batch 13b (047): review-metadata memory + belief propagation (hints from a classmate's report, own implementation)
+- joint.py: memory model on metadata only (date, log helpful, rating, verified): mean/median/pairwise/min distances,
+  Gaussian-kernel log-likelihood, smoothed Bernoulli; HGB vs LR. Trained on tune seen proxies only (3 query vs 2 known
+  reviews for gold AND competitors), never on 5-review real queries; 5-review queries/memories scored as the mean over
+  paired 3/2-review subsets. Offset z + a (m - b), b an absolute log-odds level fixed on tune.
+- bp_scores: sum-product BP on each query's top K, soft at-most-one per product (eps), optional null state, damping,
+  log space, O(iters * N * K) with sorted reduceat; score u + beta * mu (beta 0 = original order, verified).
+- exp/joint_eval.py: memory grid on tune (no competition), then dsm/comp/BP grids on memory-adjusted scores with the
+  full test set as competition, chosen on tune J (seen guard); holdout for selected only; size sweep; duplicate-gold
+  robustness (unseen twins of 10% / 25% of real queries); review-count probe of m (5 vs 3 reviews, same pairs).
+- `joint.py apply` reproduces the study's test CSV byte for byte (synthetic); no memory + no competition reproduces 012.
