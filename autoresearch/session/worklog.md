@@ -239,3 +239,15 @@ Next: variant B (--stage-seenrev-qrev 3: features from the first 3 reviews of ev
 - Estimates (full run, 4000 steps, top-30 over 955,740 inference pairs): train 128 min + inference 192 min (83 pairs/s) = ~5.3 h + overhead.
 - AWS left ~4.3 h -> full run plus reproduction does not fit. Reduced variant (256 tokens, top-20) ~3 h with no margin.
 - Recommendation to user: finalize 012; DeBERTa only as an explicit gamble.
+
+## Batch 13 (045-047): cross-query post-processing (user-approved, CPU only)
+- 045: 012 config + --dump-final-scores (every candidate's raw final-stage score: test final/tune/fold-mean models,
+  tune OOF, holdout). Must reproduce 012 exactly (holdout preds + test CSV).
+- 046: exp/pp_eval.py on 045's scores. A = soft dual softmax, B = confidence-aware competition (z - lambda * max other
+  query's softmax prob). Grid tau {0.5,1,2} x alpha {.05,.1,.2,.4} / lambda {.25,.5,1,2}. Competition sets: one
+  validation part + 0..20k test queries (seed 42 subsets), validation rows scored by the matching validation model.
+  Selection on tune at full test competition (J, seen >= base - 0.5 pt); holdout only for the 2 selected + baseline.
+  Writes preds/test CSV of the better method (baseline if none beats tune J).
+- Synthetic checks: default byte-identical to 012; weight 0 -> identical top 10 and byte-identical CSV;
+  competition penalty == brute force; retrieval --postproc reproduces the study's test CSV byte for byte.
+- Kaggle public is NOT used to tune; at most one confirmation submission of the selected setting.

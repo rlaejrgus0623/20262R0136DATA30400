@@ -29,7 +29,7 @@ from transformers import (AutoModel, AutoModelForSequenceClassification, AutoTok
 from autoresearch import bench
 from ranking import (META_COMPONENTS, STAT_NAMES, CategoryModel, EraModel, LexicalIndex, SeenMatch,
                      StageModel, TextMatcher, TextMatcher2, SeenReviewMatcher, ensemble_scores, review_subsets, append_channel, extra_candidates, second_pass_features, top_by_score, clean, top, zscore_rows, pool_values, query_context, union_candidates,
-                     build_pools, combine_rerank, dual_softmax, evaluate_stage, gold_ranks, hit_mask,
+                     build_pools, combine_rerank, dual_softmax, evaluate_stage, postprocess, gold_ranks, hit_mask,
                      lookup_scores, metadata, mine_negatives, paired, parse_stage_variant,
                      rank_report, recall_at_10, review_stats, reviews, rrf_scores, stage_extra, stage_features,
                      stage_matrix, top_candidates, top_items, tune_lambda, tune_weights, weighted_scores)
@@ -995,6 +995,7 @@ def run(args):
             f"(seen gold {hp['seen_off']:.4f} -> {hp['seen_on']:.4f}, unseen gold {hp['unseen_off']:.4f} -> {hp['unseen_on']:.4f})")
 
     reranker, rerank_info, extra, stage_gbdt = None, {}, None, None
+    pp_val = None  # --dump-final-scores: validation models and raw scores of the chosen final stage
     ar_aux = {"setup_s": round(time.time() - run_began, 1)}
     text_matcher = TextMatcher(fields) if args.stage_text else None
     text_matcher2 = TextMatcher2(fields) if args.stage_text2 else None
@@ -1580,7 +1581,8 @@ def run(args):
                                         f"{key.replace('_', ' ')} {cc:.4f}" for key, cc in ceilings[(d, m)].items()))
                                 began = time.time()
                                 try:
-                                    res = evaluate_stage(parts, cfg, fold, share)
+                                    res = evaluate_stage(parts, cfg, fold, share,
+                                                         keep_models=args.dump_final_scores)
                                 except ImportError as error:
                                     log(f"Final-stage config {text(c)}: skipped ({error}; pip install lightgbm)")
                                     continue
@@ -1602,6 +1604,11 @@ def run(args):
                     log(f"Final-stage configuration chosen on tune(CV): {text(chosen)} "
                         f"(best {text(best)} J {j_cv[best]:.4f} vs baseline {text(baseline)} J {j_cv[baseline]:.4f}, "
                         f"needs +{args.stage_variant_min_gain})")
+                    if args.dump_final_scores:
+                        pp_val = {"models": results[chosen]["models"], "val": results[chosen]["val"],
+                                  "gold_fit": np.asarray(gold_fit), "gold_all": np.asarray(gold_all)}
+                    for r in results.values():
+                        r.pop("models", None)
                     hits_file = {f"linear_{a}_{b}": h for (a, b), h in lin_hits.items()}
                     for c, r in results.items():
                         hits_file.update({f"{name(c)}_{a}_holdout": h for a, h in r["holdout_hits"].items()})
@@ -1930,7 +1937,7 @@ def run(args):
                                      label="test (2nd pass b)", cache=args.output / "ce" / f"test_r2b_{stage_r2b_tag}")
                 r2b_test = lookup_scores(top_b, sc_b, items_full, missing="-inf")
 
-            def stage_predict(model, choice):
+            def stage_inputs(choice):
                 items_g = items[:, :choice["depth"]]
                 if more is not None and choice["seen"] > 0:
                     items_g = union_candidates(items_g, more[:, :choice["seen"]])
@@ -1962,10 +1969,40 @@ def run(args):
                 if rev_test is not None:
                     X_g = np.concatenate([X_g] + [second_pass_features(lookup_scores(items_full, v, items_g))
                                                   for v in rev_test], axis=2)
-                return top_items(items_g, ensemble_scores(model, dict({"X": X_g, "items": items_g}, **(alt_g or {}))))
+                return dict({"X": X_g, "items": items_g}, **(alt_g or {}))
+
+            def stage_predict(model, choice):
+                inp = stage_inputs(choice)
+                return top_items(inp["items"], ensemble_scores(model, inp))
 
             log(f"Test final stage: {stage_choice['text']}")
-            preds["stage_gbdt"] = stage_predict(stage_gbdt, stage_choice)
+            inp = stage_inputs(stage_choice)
+            s_final = ensemble_scores(stage_gbdt, inp)
+            s_use = s_final
+            if args.postproc != "none":
+                s_use = postprocess(inp["items"], s_final, n_products, args.postproc, args.pp_tau, args.pp_weight)
+                changed = (top_items(inp["items"], s_use) != top_items(inp["items"], s_final)).any(axis=1).mean()
+                log(f"Post-processing {args.postproc} (tau {args.pp_tau:g}, weight {args.pp_weight:g}) across "
+                    f"{len(test)} test queries: top 10 changed for {changed:.1%} of them")
+            preds["stage_gbdt"] = top_items(inp["items"], s_use)
+            if args.dump_final_scores:
+                if pp_val is None:
+                    raise RuntimeError("--dump-final-scores needs the learned final stage on tune/holdout")
+                ms = pp_val["models"]
+                dump = {"test_items": inp["items"], "test_final": s_final,
+                        "test_tune": ensemble_scores(ms["tune"], inp),
+                        "test_folds": np.mean([ensemble_scores(m, inp) for m in ms["folds"]], axis=0),
+                        "gold_fit": pp_val["gold_fit"], "gold_all": pp_val["gold_all"],
+                        "item_ids": np.asarray(item_ids, dtype=str),
+                        "test_qids": np.asarray([r["query_id"] for r in test], dtype=str),
+                        "n_products": np.int64(n_products)}
+                for key, v in pp_val["val"].items():
+                    dump.update({f"val_{key}_items": v["items"], f"val_{key}_gold": v["gold"],
+                                 f"val_{key}_scores": v["scores"]})
+                np.savez(args.output / "final_scores.npz", **dump)
+                log(f"Saved every final-stage candidate score (test: final, tune model, fold mean; validation) "
+                    f"to {args.output / 'final_scores.npz'}")
+            del inp
             if stage_base is not None:
                 preds["stage_baseline"] = stage_predict(stage_base, stage_base_choice)
             selected = "stage_gbdt"
@@ -2111,6 +2148,14 @@ def main():
     parser.add_argument("--rerank2c-profile", type=int, default=0,
                         help="Train --rerank2c for this many steps only, measure speed / VRAM / loss (and the ELECTRA "
                              "recipe for calibration), write them to aux.json and stop.")
+    parser.add_argument("--dump-final-scores", action="store_true",
+                        help="Save the raw final-stage score of every candidate (test: final model, tune model, "
+                             "fold-model mean; tune out-of-fold and holdout) to <output>/final_scores.npz.")
+    parser.add_argument("--postproc", choices=("none", "dsm", "comp"), default="none",
+                        help="Test post-processing across all test queries: dsm = soft dual softmax, "
+                             "comp = confidence-aware competition (ranking.postprocess).")
+    parser.add_argument("--pp-tau", type=float, default=1.0)
+    parser.add_argument("--pp-weight", type=float, default=0.0, help="alpha (dsm) or lambda (comp)")
     parser.add_argument("--ar-analysis", action="store_true",
                         help="With --ar-dump: add bottleneck analysis numbers (stage-wise recall, error "
                              "decomposition, model complementarity, review-count probe) to aux.json.")

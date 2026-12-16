@@ -822,7 +822,7 @@ def hit_mask(items, scores, gold, k=10):
     return (top_items(items, scores, k) == np.asarray(gold)[:, None]).any(axis=1)
 
 
-def evaluate_stage(parts, cfg, fold, share, log=None):
+def evaluate_stage(parts, cfg, fold, share, log=None, keep_models=False):
     """One final-stage configuration: 5-fold CV on the tune parts (out-of-fold top 10 per query)
     and a model fitted on all tune parts judged on the holdout parts.
     parts: {(kind, split): {"items", "gold", "X"}}, kind in real/seen/unseen, split in tune/holdout;
@@ -834,8 +834,11 @@ def evaluate_stage(parts, cfg, fold, share, log=None):
                                       for (a, b), p in parts.items() if b in labels])
 
     oof = {key: np.full(p["items"].shape, -np.inf, dtype=np.float32) for key, p in parts.items() if key[1] == "tune"}
+    fold_models = []
     for f in np.unique(fold):
         m = fit({"tune"}, fold != f)
+        if keep_models:
+            fold_models.append(m)
         for key in oof:
             p = parts[key]
             oof[key][fold == f] = ensemble_scores(m, p, fold == f)
@@ -849,10 +852,16 @@ def evaluate_stage(parts, cfg, fold, share, log=None):
             hold_top[a] = top_items(p["items"], s)
             hold_rank[a] = gold_ranks(p["items"], s, np.asarray(p["gold"]))  # 1-based, inf = not a candidate
     hold_hits = {a: (t == np.asarray(parts[(a, "holdout")]["gold"])[:, None]).any(axis=1) for a, t in hold_top.items()}
-    return {"cv": {a: float(h.mean()) for a, h in cv_hits.items()},
-            "holdout": {a: float(h.mean()) for a, h in hold_hits.items()},
-            "cv_hits": cv_hits, "holdout_hits": hold_hits, "holdout_top": hold_top, "holdout_rank": hold_rank,
-            "holdout_scores": hold_scores}
+    out = {"cv": {a: float(h.mean()) for a, h in cv_hits.items()},
+           "holdout": {a: float(h.mean()) for a, h in hold_hits.items()},
+           "cv_hits": cv_hits, "holdout_hits": hold_hits, "holdout_top": hold_top, "holdout_rank": hold_rank,
+           "holdout_scores": hold_scores}
+    if keep_models:  # for post-processing studies: validation models and every candidate's raw score
+        out["models"] = {"folds": fold_models, "tune": m}
+        out["val"] = {f"{a}_{b}": {"items": p["items"], "gold": np.asarray(p["gold"]),
+                                   "scores": oof[(a, b)] if b == "tune" else hold_scores[a]}
+                      for (a, b), p in parts.items()}
+    return out
 
 
 def paired(hits, base_hits):
@@ -889,6 +898,53 @@ def dual_softmax(pools, scores, n_products, tau=1.0, alpha=1.0):
     out = np.full(pools.shape, -np.inf, dtype=np.float64)
     out[rows, cols] = combined
     return out
+
+
+def _row_z(pools, scores):
+    valid = (pools >= 0) & np.isfinite(scores)
+    s = np.where(valid, scores, np.nan).astype(np.float64)
+    z = (s - np.nanmean(s, axis=1, keepdims=True)) / (np.nanstd(s, axis=1, keepdims=True) + 1e-6)
+    return valid, z
+
+
+def competition_penalty(pools, scores, tau=1.0, lam=1.0, return_penalty=False):
+    """Confidence-aware competition: S(q,i) = z_qi - lam * C_qi with p_qi = softmax_i(z_qi / tau) and
+    C_qi = max over the OTHER queries r of p_ri (0 when no other query has product i as a candidate).
+    Uses each product's largest and second-largest p, so a query never competes with itself."""
+    valid, z = _row_z(pools, scores)
+    e = np.where(valid, z / tau, -np.inf)
+    e = e - e.max(axis=1, keepdims=True)
+    p = np.exp(e)
+    p /= p.sum(axis=1, keepdims=True)
+    rows, cols = np.nonzero(valid)
+    items, pv = pools[rows, cols], p[rows, cols]
+    order = np.lexsort((-pv, items))
+    it_s, pv_s, rw_s = items[order], pv[order], rows[order]
+    first = np.r_[True, it_s[1:] != it_s[:-1]]
+    starts = np.flatnonzero(first)
+    group = np.cumsum(first) - 1
+    top1, top1_row = pv_s[starts], rw_s[starts]
+    has2 = np.r_[starts[1:], len(it_s)] - starts > 1
+    top2 = np.where(has2, pv_s[np.minimum(starts + 1, len(it_s) - 1)], 0.0)
+    c_s = np.where(rw_s == top1_row[group], top2[group], top1[group])
+    c = np.empty_like(c_s)
+    c[order] = c_s
+    pen = np.zeros(pools.shape)
+    pen[rows, cols] = lam * c
+    out = np.where(valid, z - pen, -np.inf)
+    return (out, pen) if return_penalty else out
+
+
+def postprocess(pools, scores, n_products, method="none", tau=1.0, weight=0.0):
+    """Final-stage post-processing across all queries scored together: "dsm" = soft dual softmax
+    (weight = alpha), "comp" = confidence-aware competition (weight = lambda), "none" = unchanged."""
+    if method == "none":
+        return scores
+    if method == "dsm":
+        return dual_softmax(pools, scores, n_products, tau=tau, alpha=weight)
+    if method == "comp":
+        return competition_penalty(pools, scores, tau=tau, lam=weight)
+    raise ValueError(f"unknown post-processing {method}")
 
 
 # ----------------------------------------------------------------------------- diagnostics
