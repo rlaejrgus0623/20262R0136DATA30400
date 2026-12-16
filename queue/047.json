@@ -1,4 +1,12 @@
 {
  "id": "047",
- "op": "stop"
+ "commit": "a1399feb534c0f3cc4add582ea80ee3f9787a4f5",
+ "entry": "exp/joint.sh",
+ "args": [
+  "045"
+ ],
+ "timeout_min": 75,
+ "compare_to": "012",
+ "note": "review-metadata memory + dsm/comp/belief propagation study on 045 scores",
+ "submitted_epoch": 1797427790
 }
