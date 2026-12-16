@@ -16,14 +16,14 @@
  "metrics": {},
  "status": "ok",
  "timing": {
-  "heartbeat_epoch": 1797333719,
-  "uptime_h": 0.598
+  "heartbeat_epoch": 1797397019,
+  "uptime_h": 0.033
  },
  "worker": {
   "bench": "41099797ac538db1",
   "evaluate": "7ba426c77f4233d4",
   "firewall": "c9c589751fe6f06c",
-  "state": "stopped by request",
+  "state": "idle",
   "version": "1",
   "worker": "727c202186d03fce"
  }
