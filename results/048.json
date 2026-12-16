@@ -1,0 +1,22 @@
+{
+ "aux": {},
+ "commit": "992f2c774a56546c7597ece6ad3b113bfdaaac9a",
+ "dropped": 0,
+ "env": {
+  "cuda": "True",
+  "gpu": "NVIDIA L4",
+  "lightgbm": "4.7.0",
+  "numpy": "2.2.6",
+  "python": "3.10.20",
+  "sklearn": "1.7.2",
+  "torch": "2.10.0+cu128",
+  "transformers": "4.51.3"
+ },
+ "id": "048",
+ "metrics": {},
+ "status": "stopped",
+ "timing": {},
+ "worker": {
+  "version": "1"
+ }
+}
