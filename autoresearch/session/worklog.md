@@ -232,3 +232,10 @@ Next: variant B (--stage-seenrev-qrev 3: features from the first 3 reviews of ev
 - B removes the shortcut by construction and leaves dJ 0.0000 (p=0.50), J_proxy +0.08 pt (seed noise ~0.3 pt). A keeps part of the shortcut (AUC 0.76) and moves test top-1 train share by -1 pt.
 - 038 (subset score ensemble over B) dropped from the queue: B shows no signal to average, and the ensemble only changes 5-review queries, whose holdout golds are never training products, so its intended benefit (training-product golds in 5-review queries) cannot be measured on holdout at all; at most ~ the seen gain of B (+0.35 pt seen, ~+0.16 pt J-equivalent), within noise.
 - 037 C (3 reviews + no share): J 0.7599 (+0.15 pt, p=0.25), J_proxy 0.70459 (+0.23 pt), test top-1 train 0.559. Same as B within noise; not adopted. seenrev direction closed, 012 remains final. AWS used this batch ~1.2 h.
+
+## 043 — DeBERTa-v3-base second-pass profile (L4, group 8, batch 4, lr 2e-5, 150 steps)
+- Training: 16.6 pairs/s with grad checkpointing (peak 5.6 GB); checkpointing off -> OOM on 22 GB. ELECTRA same setup: 29.4 pairs/s.
+- Loss: flat at chance (2.079 -> 2.071..2.087) over 150 steps (lr still in warmup, 7.5e-6 at step 150). ELECTRA starts at 1.24 (already a reranker). No evidence of learning yet.
+- Estimates (full run, 4000 steps, top-30 over 955,740 inference pairs): train 128 min + inference 192 min (83 pairs/s) = ~5.3 h + overhead.
+- AWS left ~4.3 h -> full run plus reproduction does not fit. Reduced variant (256 tokens, top-20) ~3 h with no margin.
+- Recommendation to user: finalize 012; DeBERTa only as an explicit gamble.
