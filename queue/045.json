@@ -1,0 +1,12 @@
+{
+ "id": "045",
+ "commit": "cf0af542575fd6c2ee5f2b38018a29d416372dfb",
+ "entry": "exp/run.sh",
+ "args": [
+  "--dump-final-scores"
+ ],
+ "timeout_min": 90,
+ "compare_to": "012",
+ "note": "012 config + dump every final-stage candidate score (must equal 012)",
+ "submitted_epoch": 1797399924
+}
