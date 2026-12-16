@@ -1,0 +1,68 @@
+{
+ "aux": {
+  "profile.batch": 4,
+  "profile.electra.chance_loss": 2.0794,
+  "profile.electra.ckpt_on_pairs_s": 29.4,
+  "profile.electra.ckpt_on_peak_gb": 4.79,
+  "profile.electra.est_infer_min": 113.0,
+  "profile.electra.est_train_min_ckpt_on": 72.6,
+  "profile.electra.infer_pairs_s": 141.0,
+  "profile.electra.loss.w00": 1.2401,
+  "profile.electra.loss.w01": 1.4176,
+  "profile.electra.loss.w02": 1.1401,
+  "profile.electra.steps_done": 60,
+  "profile.full_steps": 4000,
+  "profile.gpu_total_gb": 22.0,
+  "profile.group": 8,
+  "profile.infer_pairs": 955740,
+  "profile.lr": 2e-05,
+  "profile.new.chance_loss": 2.0794,
+  "profile.new.ckpt_off_oom": 1,
+  "profile.new.ckpt_on_pairs_s": 16.6,
+  "profile.new.ckpt_on_peak_gb": 5.63,
+  "profile.new.est_infer_min": 191.7,
+  "profile.new.est_train_min_ckpt_on": 128.5,
+  "profile.new.infer_pairs_s": 83.1,
+  "profile.new.loss.w00": 2.0792,
+  "profile.new.loss.w01": 2.0788,
+  "profile.new.loss.w02": 2.0756,
+  "profile.new.loss.w03": 2.083,
+  "profile.new.loss.w04": 2.0734,
+  "profile.new.loss.w05": 2.0821,
+  "profile.new.loss.w06": 2.0872,
+  "profile.new.loss.w07": 2.0714,
+  "profile.new.steps_done": 150,
+  "setup_s": 468.0
+ },
+ "commit": "303383bd2205bf2bf92475529d54d44b9b7466ab",
+ "dropped": 0,
+ "env": {
+  "cuda": "True",
+  "gpu": "NVIDIA L4",
+  "lightgbm": "4.7.0",
+  "numpy": "2.2.6",
+  "python": "3.10.20",
+  "sklearn": "1.7.2",
+  "torch": "2.10.0+cu128",
+  "transformers": "4.51.3"
+ },
+ "id": "043",
+ "metrics": {
+  "no_predictions": 1
+ },
+ "status": "invalid",
+ "timing": {
+  "exit_code": 0,
+  "finished_epoch": 1797398281,
+  "gpu_peak_mb": 21870,
+  "run_s": 1259.8
+ },
+ "worker": {
+  "bench": "41099797ac538db1",
+  "evaluate": "7ba426c77f4233d4",
+  "firewall": "c9c589751fe6f06c",
+  "head": "992f2c774a56",
+  "version": "1",
+  "worker": "727c202186d03fce"
+ }
+}
