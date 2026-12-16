@@ -263,3 +263,15 @@ Next: variant B (--stage-seenrev-qrev 3: features from the first 3 reviews of ev
   full test set as competition, chosen on tune J (seen guard); holdout for selected only; size sweep; duplicate-gold
   robustness (unseen twins of 10% / 25% of real queries); review-count probe of m (5 vs 3 reviews, same pairs).
 - `joint.py apply` reproduces the study's test CSV byte for byte (synthetic); no memory + no competition reproduces 012.
+
+## Results batch 13 (045-047) — holdout, full test set as competition
+- 045: dump run, identical to 012 (J 0.7584; test CSV byte-identical).
+- 046 (dsm tau 2, alpha 0.4 on raw scores): J 0.7640 (+0.56, p 0.02); real 0.7525 (-0.2), seen 0.7775 (+1.45), unseen 0.6545.
+- 047 (memory HGB a 0.5, b -3.395 + BP K50 T2 iters16 damping .5 eps 0 null 0 beta .5): J 0.7762 (+1.78, p<0.001),
+  real 0.7530 (-0.15, +42/-45), seen 0.8035 (+4.05, +99/-18), unseen 0.6550 (+0.45); J_proxy 0.7233 vs 0.7023.
+  Ablations: memory only J 0.7669 (real -1.2, seen +3.25, unseen -1.05); BP only (raw) J 0.7708 (real +0.85,
+  seen +1.7, unseen +1.5). Memory pair AUC (tune OOF): HGB 0.787, LR 0.778, days-only 0.738.
+  Review-count probe on m: AUC 0.501 (HGB), 0.497 (LR) -> no shortcut. Duplicate twins 10/25%: real 0.754/0.753
+  (memory-only 0.7425) -> robust. Gain grows with competition size (tune real 0.735 at n=0 -> 0.758 at 19,858).
+  Test top-1 training share 0.56 -> 0.66 (diagnostic only).
+- Prepared: configs/final_joint.json + reproduce.sh step 7 (joint.py apply). Pending: Kaggle check of 047, reproduction.

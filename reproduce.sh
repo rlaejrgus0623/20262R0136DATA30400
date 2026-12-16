@@ -14,8 +14,11 @@
 #      on the top 30 (trained here on the fit split with same-category hard negatives -> outputs_r2/, ~2.5 h,
 #      skipped when outputs_r2/ holds the downloaded model), lexical-evidence features (TextMatcher), learned
 #      final stage (bagged gradient-boosted trees + candidate-relative features)
+#   7. review-metadata memory (gradient-boosted classifier on date / helpful votes / rating / verified
+#      distances between the query's reviews and a candidate's known reviews) + sum-product belief
+#      propagation over all test queries' top 50 candidates (joint.py, CPU)
 #                                                                     -> outputs_final/<ID>_final.csv (~5 h)
-# This is the configuration of the final Kaggle submission (validation J 0.7584, public LB 0.84268).
+# Run 047 configuration (validation J 0.7762 vs 0.7584 for 012; 012 = stage 6 alone, public LB 0.84268).
 #
 # REUSE_CACHE=<dir>: reuse reranker scores / encodings / candidate pools computed earlier with the same code
 # (keys include the model paths and a fingerprint of the code), e.g. to re-check a finished run quickly.
@@ -101,6 +104,11 @@ python retrieval.py --data "$DATA" --student-id "$STUDENT_ID" \
   --rerank --rerank-model outputs_v4/reranker --rerank-epochs 0 --rerank-bf16 --rerank-depth 100 \
   --rerank-test-model outputs_v5/reranker_full ${EXTRA[@]+"${EXTRA[@]}"} --rerank-weights \
   --stage-depths 100 --stage-variants gbdt_bag+x --rerank2 --rerank2-dir outputs_r2 --stage-text \
-  "${CACHE_ARGS[@]}" --output outputs_final > reproduce_final.log 2>&1
+  "${CACHE_ARGS[@]}" --output outputs_final --dump-final-scores > reproduce_final.log 2>&1
+# 7. review-metadata memory + belief propagation across all test queries (CPU, a few minutes; joint.py,
+#    configuration chosen on tune in run 047: configs/final_joint.json)
+mv "outputs_final/${STUDENT_ID}_final.csv" "outputs_final/${STUDENT_ID}_final_stage_only.csv"
+python joint.py apply --dump outputs_final/final_scores.npz --data "$DATA" --config configs/final_joint.json \
+  --out "outputs_final/${STUDENT_ID}_final.csv" >> reproduce_final.log 2>&1
 python check_submission.py "outputs_final/${STUDENT_ID}_final.csv" --data "$DATA"
 echo "Done: outputs_final/${STUDENT_ID}_final.csv"
