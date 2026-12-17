@@ -2,7 +2,7 @@
 
 같은 상품의 리뷰 5개를 받아, 상품 5만 개의 카탈로그에서 해당 상품일 가능성이 높은 상품 ID 10개를 찾는다. 평가 지표는 Recall@10이다.
 
-**최종 제출: Kaggle public Recall@10 0.85728** (실험 047, `bash reproduce.sh 학번` → `outputs_final/학번_final.csv`, 재현 확인 완료)
+**최종 제출: Kaggle public Recall@10 0.85728** (실험 047, `bash reproduce.sh 학번` → `outputs_final/학번_final.csv`)
 
 학습된 모델: [Google Drive](https://drive.google.com/drive/folders/1fCKho5u_yiWLiCAbLopJaZXhyhI1nRPB?usp=sharing) (`backup_models.zip`, `outputs_r2.zip`)
 
@@ -85,7 +85,11 @@ bash reproduce.sh 학번
 - 결과: `outputs_final/학번_final.csv`(제출 파일). 마지막에 `check_submission.py`가 형식을 검사한다.
 - 단계: bi-encoder 1·2라운드 → ELECTRA 재정렬기(fit / train 전체) → MiniLM 재정렬기 → 최종 단계(2차 재정렬기 학습 포함) → 후처리(`joint.py apply`, 설정 `configs/final_joint.json`: 메타데이터 매칭 모델 학습 후 점수 보정, belief propagation). 최종 단계만의 결과는 `outputs_final/학번_final_stage_only.csv`로 남는다. 단계별 시간과 출력 폴더는 `reproduce.sh` 머리말에 있다. 결과가 이미 있는 단계는 건너뛰므로, 중간에 끊겨도 같은 명령으로 이어서 실행된다.
 - 시드는 42로 고정했다(`random`, `numpy`, `torch`, `torch.cuda`). 최종 단계는 `--stage-seed`로 바꿀 수 있고, 시드 43에서도 같은 결론(J 0.7591)이었다.
-- 재현 확인: 새로 받은 저장소에서 A 방식으로 실행해 Kaggle에 낸 파일과 **바이트 단위로 같은** 결과를 얻었다(012: 2026-12-11, 047: 2026-12-17, ml.g6.2xlarge, 이미 계산한 점수 캐시 재사용 `REUSE_CACHE`). GPU 연산의 비결정성 때문에 캐시 없이 다시 채점하면 점수가 아주 조금 다를 수 있다.
+- 재현 확인:
+  - 1~6단계(최종 단계까지)는 012와 같은 명령이다. 012는 새로 받은 저장소에서 A 방식으로 실행해 Kaggle에 낸 파일과 **바이트 단위로 같은** 결과를 얻었다(2026-12-11, ml.g6.2xlarge, 이미 계산한 점수 캐시 재사용 `REUSE_CACHE`). 최종 단계 점수를 저장하는 `--dump-final-scores`를 켜도 제출 파일이 바뀌지 않음을 실험 045에서 확인했다.
+  - 7단계(`joint.py apply`)는 CPU에서 시드를 고정해 실행되는 결정적 단계이며, Kaggle에 낸 047 파일을 만든 분석 코드(`exp/joint_eval.py`)와 같은 함수(`joint.test_scores`)로 같은 결과를 낸다.
+  - 047 전체를 새 저장소에서 한 번에 다시 실행하는 확인은 수업 AWS 사용 시간이 끝나 마치지 못했다.
+  - GPU 연산의 비결정성 때문에 캐시 없이 다시 채점하면 점수가 아주 조금 다를 수 있다.
 
 이전 버전(v1~v10)은 `run_all.sh`, `run_v5.sh` ~ `run_v10.sh`로 실행한다(아래 각 절 참고).
 
