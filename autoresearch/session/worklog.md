@@ -275,3 +275,6 @@ Next: variant B (--stage-seenrev-qrev 3: features from the first 3 reviews of ev
   (memory-only 0.7425) -> robust. Gain grows with competition size (tune real 0.735 at n=0 -> 0.758 at 19,858).
   Test top-1 training share 0.56 -> 0.66 (diagnostic only).
 - Prepared: configs/final_joint.json + reproduce.sh step 7 (joint.py apply). Pending: Kaggle check of 047, reproduction.
+
+## Kaggle check — 047 (memory + BP): public 0.85728 vs 012 0.84268 (+1.46 pt). Single confirmation submission,
+no setting chosen on it. Validation predicted +1.78 J; direction and size agree. Pending: reproduction (cell B).
