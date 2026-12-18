@@ -4,7 +4,10 @@ Kept free of torch so it can be tested without a GPU. retrieval.py supplies the 
 """
 import html
 import re
-import resource
+try:
+    import resource  # Unix only; used for the peak-RAM log line
+except ImportError:
+    resource = None
 import time
 
 import numpy as np
@@ -186,7 +189,7 @@ def build_pools(channel_fn, n_queries, names, per_channel=100, chunk=2000, block
         if saved is not None:
             np.savez(saved, pools=pools[c_start:c_stop], z=z_all[c_start:c_stop])
         if n_queries > 5000:
-            peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024 / 1024
+            peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024 / 1024 if resource else float("nan")
             log(f"Pools {c_stop}/{n_queries} ({time.time() - began:.0f}s, peak RAM {peak:.1f} GB)")
     return pools, z_all
 
