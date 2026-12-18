@@ -68,7 +68,7 @@ def gold_rank(rank, gold):
     return np.where(hit.any(1), hit.argmax(1) + 1, 101)
 
 
-def save_ranks(out, hold, gold_h, item_ids, method, ranks):
+def save_ranks(out, hold, gold_h, item_ids, method, ranks, tops):
     """Holdout case list for the report's case studies: query id, gold product, gold rank per method.
     Stays on this computer; read the reviews of interesting queries yourself."""
     import csv
@@ -81,7 +81,10 @@ def save_ranks(out, hold, gold_h, item_ids, method, ranks):
     for row, g, rk in zip(hold, gold_h, ranks):
         r = table.setdefault(row["query_id"], {"query_id": row["query_id"], "gold_item_id": item_ids[g]})
         r[f"rank_{method}"] = int(rk)
-    cols = ["query_id", "gold_item_id"] + sorted({k for r in table.values() for k in r if k.startswith("rank_")})
+    for row, tp in zip(hold, tops):
+        table[row["query_id"]][f"top3_{method}"] = " ".join(item_ids[i] for i in tp[:3])
+    cols = ["query_id", "gold_item_id"] + sorted({k for r in table.values() for k in r
+                                                  if k.startswith(("rank_", "top3_"))})
     with open(path, "w", encoding="utf-8", newline="") as f:
         w = csv.DictWriter(f, fieldnames=cols, restval="")
         w.writeheader()
@@ -120,7 +123,7 @@ def main():
             rk = top10(lambda s, e: lex.word_scores(texts[s:e]), len(texts), k=100 if part == "hold" else 10)
             if part == "hold":
                 result["bm25.holdout_real_r10"] = recall(rk, gold_h)
-                save_ranks(out, hold, gold_h, item_ids, "bm25", gold_rank(rk, gold_h))
+                save_ranks(out, hold, gold_h, item_ids, "bm25", gold_rank(rk, gold_h), rk)
                 log(f"bm25 holdout real R@10 = {result['bm25.holdout_real_r10']:.4f} (pipeline: 0.4745)")
             else:
                 save(out / f"{args.sid}_bm25.csv", test, rk, item_ids)
@@ -156,7 +159,7 @@ def main():
                 rk = top10(lambda s, e: (q[s:e] @ docs.T).numpy(), len(q), k=100 if part == "hold" else 10)
                 if part == "hold":
                     result[f"{m}.holdout_real_r10"] = recall(rk, gold_h)
-                    save_ranks(out, hold, gold_h, item_ids, m, gold_rank(rk, gold_h))
+                    save_ranks(out, hold, gold_h, item_ids, m, gold_rank(rk, gold_h), rk)
                     log(f"{m} holdout real R@10 = {result[f'{m}.holdout_real_r10']:.4f} (pipeline: 0.412)")
                 else:
                     save(out / f"{args.sid}_{m}.csv", test, rk, item_ids)
