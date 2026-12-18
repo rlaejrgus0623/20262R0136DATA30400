@@ -10,6 +10,10 @@ pretrained it also prints holdout Recall@10 on real queries (expected 0.4745 and
 the CSV matches the pipeline's channel. The finetuned full model was trained on every labelled query,
 so its holdout number would be inflated and is not printed.
 
+For the report's case studies it also writes holdout_ranks.csv (query id, gold product id and the gold
+product's rank under each method, 101 = outside the top 100). Pick e.g. a query BM25 gets right and
+dense retrieval misses, and the reverse, and read those queries' reviews yourself on this computer.
+
 python exp/baselines_cpu.py --data data --out baselines --sid 2025320333 --methods bm25
 python exp/baselines_cpu.py --data data --out baselines --sid 2025320333 --methods pretrained finetuned \
     --finetuned-dir outputs_v2/full_model
@@ -46,16 +50,43 @@ def save(path, rows, rankings, item_ids):
     log(f"wrote {path}")
 
 
-def top10(score_fn, n_queries, block=256):
+def top10(score_fn, n_queries, block=256, k=10):
     out = []
     for s in range(0, n_queries, block):
         S = score_fn(s, min(s + block, n_queries))
-        out += [top(row, 10) for row in S]
+        out += [top(row, k) for row in S]
     return np.array(out)
 
 
 def recall(rank, gold):
-    return float((rank == gold[:, None]).any(1).mean())
+    return float((rank[:, :10] == gold[:, None]).any(1).mean())
+
+
+def gold_rank(rank, gold):
+    """1-based rank of the gold product within the top 100, 101 when outside."""
+    hit = rank == gold[:, None]
+    return np.where(hit.any(1), hit.argmax(1) + 1, 101)
+
+
+def save_ranks(out, hold, gold_h, item_ids, method, ranks):
+    """Holdout case list for the report's case studies: query id, gold product, gold rank per method.
+    Stays on this computer; read the reviews of interesting queries yourself."""
+    import csv
+    path = out / "holdout_ranks.csv"
+    table = {}
+    if path.exists():
+        with open(path, encoding="utf-8") as f:
+            for r in csv.DictReader(f):
+                table[r["query_id"]] = r
+    for row, g, rk in zip(hold, gold_h, ranks):
+        r = table.setdefault(row["query_id"], {"query_id": row["query_id"], "gold_item_id": item_ids[g]})
+        r[f"rank_{method}"] = int(rk)
+    cols = ["query_id", "gold_item_id"] + sorted({k for r in table.values() for k in r if k.startswith("rank_")})
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=cols, restval="")
+        w.writeheader()
+        w.writerows(table.values())
+    log(f"wrote {path}")
 
 
 def main():
@@ -86,9 +117,10 @@ def main():
         lex = LexicalIndex(fields, 8.0, 1.0)
         for part in ("hold", "test"):
             texts = [" ".join(g) for g in groups[part]]
-            rk = top10(lambda s, e: lex.word_scores(texts[s:e]), len(texts))
+            rk = top10(lambda s, e: lex.word_scores(texts[s:e]), len(texts), k=100 if part == "hold" else 10)
             if part == "hold":
                 result["bm25.holdout_real_r10"] = recall(rk, gold_h)
+                save_ranks(out, hold, gold_h, item_ids, "bm25", gold_rank(rk, gold_h))
                 log(f"bm25 holdout real R@10 = {result['bm25.holdout_real_r10']:.4f} (pipeline: 0.4745)")
             else:
                 save(out / f"{args.sid}_bm25.csv", test, rk, item_ids)
@@ -121,9 +153,10 @@ def main():
             parts = ("hold", "test") if m == "pretrained" else ("test",)
             for part in parts:
                 q = enc(R.tokenize_reviews(tok, groups[part], 320, cfg["query_prefix"]), part)
-                rk = top10(lambda s, e: (q[s:e] @ docs.T).numpy(), len(q))
+                rk = top10(lambda s, e: (q[s:e] @ docs.T).numpy(), len(q), k=100 if part == "hold" else 10)
                 if part == "hold":
                     result[f"{m}.holdout_real_r10"] = recall(rk, gold_h)
+                    save_ranks(out, hold, gold_h, item_ids, m, gold_rank(rk, gold_h))
                     log(f"{m} holdout real R@10 = {result[f'{m}.holdout_real_r10']:.4f} (pipeline: 0.412)")
                 else:
                     save(out / f"{args.sid}_{m}.csv", test, rk, item_ids)
