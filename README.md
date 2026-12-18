@@ -439,6 +439,7 @@ os.environ["HF_HOME"] = "/home/ec2-user/SageMaker/hf"   # 모델 캐시를 영�
 | `joint.py` | 최종 후처리: 리뷰 메타데이터 매칭 모델(memory), belief propagation, `apply` 명령 |
 | `configs/final_joint.json` | 최종 후처리 설정(tune에서 선택) |
 | `autoresearch/`, `exp/` | 실험 대기열·작업자(숫자만 통과시키는 필터), 실험별 분석 코드와 기록 |
+| `exp/baselines_cpu.py` | 보고서용 단일 방법 기준 점수(BM25, 사전학습·파인튜닝 bi-encoder) 제출 파일을 CPU로 생성: `python exp/baselines_cpu.py --data data --sid 학번 --methods bm25 pretrained finetuned` |
 | `run_all.sh` | v1~v4 재현 스크립트 |
 | `run_v5.sh` | v5(C→B→A→D) 실행 스크립트, `run_all.sh` 다음에 실행 |
 | `run_v6.sh` | v6(리뷰 메타데이터, 최종 단계 확장) 실행 스크립트, v5 다음에 실행 |
